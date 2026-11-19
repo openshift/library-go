@@ -1,0 +1,9 @@
+reviewers:
+  - liouk
+  - everettraven
+  - tchap
+approvers:
+  - liouk
+  - everettraven
+  - tchap
+component: apiserver-auth
