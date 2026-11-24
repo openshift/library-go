@@ -213,14 +213,14 @@ func getValidityFromAnnotations(annotations map[string]string) (notBefore time.T
 	return notBefore, notAfter, ""
 }
 
-func (c RotatedSigningCASecret) resolveKeyPairGenerator() (crypto.KeyPairGenerator, error) {
+func (c RotatedSigningCASecret) resolveKeySpec() (crypto.KeySpec, error) {
 	spec, err := c.PKIConfigProvider.Config()
 	if err != nil {
-		return nil, err
+		return crypto.KeySpec{}, err
 	}
 	cfg, err := pki.ResolveCertificateConfig(spec.Certificates, pki.CertificateTypeCA, c.CertificateName)
 	if err != nil {
-		return nil, err
+		return crypto.KeySpec{}, err
 	}
 	return cfg.Key, nil
 }
@@ -244,11 +244,18 @@ func (c RotatedSigningCASecret) setSigningCertKeyPairSecret(signingCertKeyPairSe
 	var ca *crypto.TLSCertificateConfig
 	var err error
 	if c.PKIConfigProvider != nil {
-		var keyGen crypto.KeyPairGenerator
-		if keyGen, err = c.resolveKeyPairGenerator(); err != nil {
+		keySpec, err := c.resolveKeySpec()
+		if err != nil {
+			return nil, err
+		}
+		keyGen, err := keySpec.KeyPairGenerator()
+		if err != nil {
 			return nil, err
 		}
 		ca, err = crypto.NewSigningCertificate(signerName, keyGen, crypto.WithLifetime(c.Validity))
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		// legacy certificate generation
 		ca, err = crypto.MakeSelfSignedCAConfigForDuration(signerName, c.Validity)

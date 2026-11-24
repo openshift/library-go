@@ -342,19 +342,19 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 		// policy is the PKI resource's certificates section; nil means no
 		// PKI provider is wired.
 		policy *configv1alpha1.PKICertificatePolicy
-		want   crypto.KeyPairGenerator
+		want   crypto.KeySpec
 	}{
 		{
 			name:   "no PKI configured uses legacy RSA-2048",
 			policy: nil,
-			want:   mustRSA(2048),
+			want:   rsaKeySpec(2048),
 		},
 		{
 			name: "defaults apply without a CA override",
 			policy: &configv1alpha1.PKICertificatePolicy{
 				Defaults: configv1alpha1.PKIDefaultCertificateConfig{Key: rsaKey(3072)},
 			},
-			want: mustRSA(3072),
+			want: rsaKeySpec(3072),
 		},
 		{
 			name: "ECDSA-P256 CA override",
@@ -362,7 +362,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				Defaults:       configv1alpha1.PKIDefaultCertificateConfig{Key: rsaKey(2048)},
 				CACertificates: configv1alpha1.PKICertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP256)},
 			},
-			want: mustECDSA(crypto.P256),
+			want: ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "ECDSA-P384 CA override",
@@ -370,7 +370,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				Defaults:       configv1alpha1.PKIDefaultCertificateConfig{Key: rsaKey(2048)},
 				CACertificates: configv1alpha1.PKICertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP384)},
 			},
-			want: mustECDSA(crypto.P384),
+			want: ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name: "ECDSA-P521 CA override",
@@ -378,7 +378,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				Defaults:       configv1alpha1.PKIDefaultCertificateConfig{Key: rsaKey(2048)},
 				CACertificates: configv1alpha1.PKICertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP521)},
 			},
-			want: mustECDSA(crypto.P521),
+			want: ecdsaKeySpec(crypto.P521),
 		},
 		{
 			name: "RSA-2048 CA override",
@@ -386,7 +386,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				Defaults:       configv1alpha1.PKIDefaultCertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP256)},
 				CACertificates: configv1alpha1.PKICertificateConfig{Key: rsaKey(2048)},
 			},
-			want: mustRSA(2048),
+			want: rsaKeySpec(2048),
 		},
 		{
 			name: "RSA-3072 CA override",
@@ -394,7 +394,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				Defaults:       configv1alpha1.PKIDefaultCertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP256)},
 				CACertificates: configv1alpha1.PKICertificateConfig{Key: rsaKey(3072)},
 			},
-			want: mustRSA(3072),
+			want: rsaKeySpec(3072),
 		},
 		{
 			name: "RSA-4096 CA override",
@@ -402,7 +402,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				Defaults:       configv1alpha1.PKIDefaultCertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP256)},
 				CACertificates: configv1alpha1.PKICertificateConfig{Key: rsaKey(4096)},
 			},
-			want: mustRSA(4096),
+			want: rsaKeySpec(4096),
 		},
 		{
 			name: "named ECDSA override wins over RSA CA override",
@@ -411,7 +411,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				CACertificates:    configv1alpha1.PKICertificateConfig{Key: rsaKey(3072)},
 				NamedCertificates: []configv1alpha1.PKINamedCertificateConfig{namedCertificate(certName, ecdsaKey(configv1alpha1.PKIECDSACurveP521))},
 			},
-			want: mustECDSA(crypto.P521),
+			want: ecdsaKeySpec(crypto.P521),
 		},
 		{
 			name: "named RSA override wins over ECDSA CA override",
@@ -420,7 +420,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				CACertificates:    configv1alpha1.PKICertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP384)},
 				NamedCertificates: []configv1alpha1.PKINamedCertificateConfig{namedCertificate(certName, rsaKey(4096))},
 			},
-			want: mustRSA(4096),
+			want: rsaKeySpec(4096),
 		},
 		{
 			name: "named override for another certificate is ignored",
@@ -429,7 +429,7 @@ func TestSetSigningCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				CACertificates:    configv1alpha1.PKICertificateConfig{Key: ecdsaKey(configv1alpha1.PKIECDSACurveP384)},
 				NamedCertificates: []configv1alpha1.PKINamedCertificateConfig{namedCertificate("openshift.io/other.signer", rsaKey(2048))},
 			},
-			want: mustECDSA(crypto.P384),
+			want: ecdsaKeySpec(crypto.P384),
 		},
 	}
 	for _, tc := range testCases {
