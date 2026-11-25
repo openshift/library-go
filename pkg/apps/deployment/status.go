@@ -12,10 +12,17 @@ import (
 // PodContainersStatus return detailed information about deployment pods and the containers status in human readable format.
 // This can be used for cluster operator condition messages or logging.
 func PodContainersStatus(deployment *appsv1.Deployment, podClient corelistersv1.PodLister) ([]string, error) {
-	deploymentPods, err := podClient.Pods(deployment.Namespace).List(labels.SelectorFromSet(deployment.Spec.Template.Labels))
+	selector := labels.SelectorFromSet(deployment.Spec.Template.Labels)
+	deploymentPods, err := podClient.Pods(deployment.Namespace).List(selector)
 	if err != nil {
 		return nil, err
 	}
+	return podContainersStatus(deploymentPods, selector), nil
+}
+
+// podContainersStatus implements PodContainersStatus for already listed pods.
+// The selector is only used to describe the pods in the message when there are none.
+func podContainersStatus(deploymentPods []*corev1.Pod, selector labels.Selector) []string {
 	containerStates := []string{}
 
 	for i := range deploymentPods {
@@ -67,9 +74,9 @@ func PodContainersStatus(deployment *appsv1.Deployment, podClient corelistersv1.
 	}
 
 	if len(deploymentPods) == 0 {
-		containerStates = append(containerStates, fmt.Sprintf("no pods found with labels %q", labels.SelectorFromSet(deployment.Spec.Template.Labels).String()))
+		containerStates = append(containerStates, fmt.Sprintf("no pods found with labels %q", selector.String()))
 	}
-	return containerStates, nil
+	return containerStates
 }
 
 func containerPlural(c int, crashloop bool) string {
