@@ -18,6 +18,6 @@ The [operator package guide](pkg/operator/README.md) describes additional contro
 
 - **Shared use.** New helpers should solve a substantial problem with concrete use cases in at least two OpenShift repositories.
 - **Compatibility** Preserve compatibility where practical; breaking changes are acceptable when warranted but must be called out so consuming operators can update.
-- **Dependencies.** Justify new dependencies and update `vendor/` when dependencies change. Never depend on `k8s.io/kubernetes` or `openshift/origin`.
+- **Dependencies.** Justify new dependencies and update `vendor/` when dependencies change. Never depend on `k8s.io/kubernetes`, `openshift/kubernetes`, or `openshift/origin`.
 - **Backports.** For fixes likely to be backported, avoid newer Go language features and standard library APIs when practical. Older OpenShift branches may use older Go versions.
 - **Proof PRs.** Open a companion PR in at least one consuming repository that bumps library-go to your change and runs that repository's presubmits. This verifies the change in a consumer before it merges.
