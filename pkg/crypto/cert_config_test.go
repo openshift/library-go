@@ -1,6 +1,8 @@
 package crypto
 
 import (
+	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
@@ -8,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -479,4 +482,249 @@ func curveForName(c ECDSACurve) elliptic.Curve {
 
 func x509pkixName(cn, org string) pkix.Name {
 	return pkix.Name{CommonName: cn, Organization: []string{org}}
+}
+
+func TestNewCertificatesWithNow(t *testing.T) {
+	fixed := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	keyGen := ECDSAKeyPairGenerator{Curve: P256}
+
+	newCA := func(t *testing.T) *CA {
+		t.Helper()
+		caConfig, err := NewSigningCertificate("test-ca", keyGen)
+		if err != nil {
+			t.Fatalf("NewSigningCertificate() error = %v", err)
+		}
+		return &CA{
+			Config:          caConfig,
+			SerialGenerator: &RandomSerialGenerator{},
+		}
+	}
+	opts := []CertificateOption{
+		WithNow(func() time.Time { return fixed }),
+		WithLifetime(time.Hour),
+	}
+
+	testCases := []struct {
+		name   string
+		create func(t *testing.T) (*TLSCertificateConfig, error)
+	}{
+		{
+			name: "signing certificate",
+			create: func(t *testing.T) (*TLSCertificateConfig, error) {
+				return NewSigningCertificate("test-signer", keyGen, opts...)
+			},
+		},
+		{
+			name: "intermediate signing certificate",
+			create: func(t *testing.T) (*TLSCertificateConfig, error) {
+				return NewSigningCertificate("test-intermediate", keyGen, append([]CertificateOption{WithSigner(newCA(t))}, opts...)...)
+			},
+		},
+		{
+			name: "server certificate",
+			create: func(t *testing.T) (*TLSCertificateConfig, error) {
+				return newCA(t).NewServerCertificate(sets.New("example.com"), keyGen, opts...)
+			},
+		},
+		{
+			name: "client certificate",
+			create: func(t *testing.T) (*TLSCertificateConfig, error) {
+				return newCA(t).NewClientCertificate(&user.DefaultInfo{Name: "system:client"}, keyGen, opts...)
+			},
+		},
+		{
+			name: "peer certificate",
+			create: func(t *testing.T) (*TLSCertificateConfig, error) {
+				return newCA(t).NewPeerCertificate(sets.New("peer.example.com"), &user.DefaultInfo{Name: "system:peer"}, keyGen, opts...)
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := tc.create(t)
+			if err != nil {
+				t.Fatalf("create certificate error = %v", err)
+			}
+			cert := config.Certs[0]
+			if want := fixed.Add(-time.Second); !cert.NotBefore.Equal(want) {
+				t.Errorf("NotBefore = %v, want %v", cert.NotBefore, want)
+			}
+			if want := fixed.Add(time.Hour); !cert.NotAfter.Equal(want) {
+				t.Errorf("NotAfter = %v, want %v", cert.NotAfter, want)
+			}
+		})
+	}
+}
+
+func certPool(certs ...*x509.Certificate) *x509.CertPool {
+	pool := x509.NewCertPool()
+	for _, c := range certs {
+		pool.AddCert(c)
+	}
+	return pool
+}
+
+func TestCrossSignCA(t *testing.T) {
+	oldRoot, err := MakeSelfSignedCAConfigForDuration("old-root", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCA := &CA{Config: oldRoot, SerialGenerator: &RandomSerialGenerator{}}
+	newRoot, err := NewSigningCertificate("new-root", ECDSAKeyPairGenerator{Curve: P256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCA := &CA{Config: newRoot, SerialGenerator: &RandomSerialGenerator{}}
+
+	x, err := CrossSignCA(newRoot, oldCA, WithLifetime(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !x.IsCA {
+		t.Error("expected IsCA")
+	}
+	if err := x.CheckSignatureFrom(oldRoot.Certs[0]); err != nil {
+		t.Errorf("signature check failed: %v", err)
+	}
+	if !x.PublicKey.(interface{ Equal(crypto.PublicKey) bool }).Equal(newRoot.Certs[0].PublicKey) {
+		t.Error("public key differs from target")
+	}
+	if !bytes.Equal(x.RawSubject, newRoot.Certs[0].RawSubject) {
+		t.Error("RawSubject differs from target")
+	}
+	if !bytes.Equal(x.SubjectKeyId, newRoot.Certs[0].SubjectKeyId) {
+		t.Error("SubjectKeyId differs from target")
+	}
+	if !bytes.Equal(x.AuthorityKeyId, oldRoot.Certs[0].SubjectKeyId) {
+		t.Error("AuthorityKeyId is not the previous CA's SubjectKeyId")
+	}
+	if x.NotAfter.After(oldRoot.Certs[0].NotAfter) {
+		t.Errorf("NotAfter %v exceeds previous CA NotAfter %v", x.NotAfter, oldRoot.Certs[0].NotAfter)
+	}
+
+	leaf, err := newCA.NewServerCertificate(sets.New("example.com"), ECDSAKeyPairGenerator{Curve: P256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := leaf.Certs[0].Verify(x509.VerifyOptions{
+		DNSName:       "example.com",
+		Roots:         certPool(oldRoot.Certs[0]),
+		Intermediates: certPool(x),
+	}); err != nil {
+		t.Errorf("leaf did not verify through the bridge: %v", err)
+	}
+}
+
+func TestCrossSignCAHonorsWithNow(t *testing.T) {
+	oldRoot, err := NewSigningCertificate("old-root", ECDSAKeyPairGenerator{Curve: P256}, WithLifetime(1000*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCA := &CA{Config: oldRoot, SerialGenerator: &RandomSerialGenerator{}}
+	newRoot, err := NewSigningCertificate("new-root", RSAKeyPairGenerator{Bits: 2048})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(10 * time.Hour)
+	x, err := CrossSignCA(newRoot, oldCA, WithNow(func() time.Time { return now }), WithLifetime(5*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := now.Add(5 * time.Hour); x.NotAfter.Unix() != want.Unix() {
+		t.Errorf("NotAfter = %v, want %v", x.NotAfter, want)
+	}
+	if err := x.CheckSignatureFrom(oldRoot.Certs[0]); err != nil {
+		t.Errorf("signature check failed: %v", err)
+	}
+}
+
+func TestCrossSignCARejectsSignerAndSubject(t *testing.T) {
+	oldRoot, err := NewSigningCertificate("old-root", ECDSAKeyPairGenerator{Curve: P256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCA := &CA{Config: oldRoot, SerialGenerator: &RandomSerialGenerator{}}
+	newRoot, err := NewSigningCertificate("new-root", ECDSAKeyPairGenerator{Curve: P256})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCases := []struct {
+		name string
+		opt  CertificateOption
+	}{
+		{
+			name: "signer",
+			opt:  WithSigner(oldCA),
+		},
+		{
+			name: "subject",
+			opt:  WithSubject(pkix.Name{CommonName: "other"}),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := CrossSignCA(newRoot, oldCA, tc.opt); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+func TestCrossSignCARejectsExpiredPrevious(t *testing.T) {
+	start := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	oldRoot, err := NewSigningCertificate("old-root", ECDSAKeyPairGenerator{Curve: P256},
+		WithNow(func() time.Time { return start }),
+		WithLifetime(time.Hour),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCA := &CA{Config: oldRoot, SerialGenerator: &RandomSerialGenerator{}}
+	newRoot, err := NewSigningCertificate("new-root", ECDSAKeyPairGenerator{Curve: P256})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCases := []struct {
+		name    string
+		now     time.Time
+		wantErr bool
+	}{
+		{
+			name:    "previous still valid",
+			now:     start.Add(30 * time.Minute),
+			wantErr: false,
+		},
+		{
+			name:    "previous expires exactly now",
+			now:     oldRoot.Certs[0].NotAfter,
+			wantErr: true,
+		},
+		{
+			name:    "previous expired",
+			now:     start.Add(2 * time.Hour),
+			wantErr: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			x, err := CrossSignCA(newRoot, oldCA, WithNow(func() time.Time { return tc.now }))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got a bridge valid %v to %v", x.NotBefore, x.NotAfter)
+				}
+				if !strings.Contains(err.Error(), "expired") {
+					t.Errorf("error %q does not mention expiry", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !x.NotAfter.After(x.NotBefore) {
+				t.Errorf("NotAfter %v is not after NotBefore %v", x.NotAfter, x.NotBefore)
+			}
+		})
+	}
 }
