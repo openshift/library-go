@@ -343,7 +343,12 @@ func previousCA(secret *corev1.Secret) *crypto.CA {
 	return ca
 }
 
-// parseTrustBundle returns the certificates in the bundle ConfigMap.
+// parseTrustBundle returns the certificates in the bundle ConfigMap. It reads
+// the bundle as PlanTrustBundle does: blocks that are not certificates or do
+// not parse are skipped, so one bad block does not cost consumers the valid
+// certificates around it while the trust bundle controller repairs it. It
+// fails only when the ConfigMap or its key is missing or empty, or when no
+// certificate parses.
 func parseTrustBundle(cm *corev1.ConfigMap) ([]*x509.Certificate, error) {
 	if cm == nil {
 		return nil, errors.New("configmap doesn't exist")
@@ -352,5 +357,9 @@ func parseTrustBundle(cm *corev1.ConfigMap) ([]*x509.Certificate, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("missing %s", BundleDataKey)
 	}
-	return ParseChain([]byte(data))
+	certs, discarded := parseBundle([]byte(data))
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("%s holds no parsable certificate (%d blocks discarded)", BundleDataKey, discarded)
+	}
+	return certs, nil
 }

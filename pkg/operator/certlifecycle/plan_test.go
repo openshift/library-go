@@ -92,6 +92,13 @@ func TestPlanCertificate(t *testing.T) {
 	s1Secret := testpki.SecretFor(t, s1.Config)
 	s1Bundle := testpki.BundleFor(t, s1.Config.Certs...)
 	s1s2Bundle := testpki.BundleFor(t, s1.Config.Certs[0], s2.Config.Certs[0])
+	// A bundle holding s1 next to a CERTIFICATE block that does not parse and
+	// a line that is not PEM, as a hand edit can leave it.
+	const corruptBlock = "-----BEGIN CERTIFICATE-----\nanVuaw==\n-----END CERTIFICATE-----\n"
+	s1CorruptBundle := testpki.BundleFor(t, s1.Config.Certs...)
+	s1CorruptBundle.Data[BundleDataKey] += corruptBlock + "not PEM at all\n"
+	garbageBundle := testpki.BundleFor(t, s1.Config.Certs...)
+	garbageBundle.Data[BundleDataKey] = corruptBlock + "not PEM at all\n"
 
 	observe := func(spec Certificate, secret, issuer *corev1.Secret, bundle *corev1.ConfigMap, keys KeyResolution) ObservedCertificate {
 		return ObservedCertificate{
@@ -231,6 +238,30 @@ func TestPlanCertificate(t *testing.T) {
 			name:                "trust bundle missing",
 			spec:                routineLeaf,
 			obs:                 observe(routineLeaf, testpki.SecretFor(t, leaf), s1Secret, nil, resolved),
+			now:                 at(time.Hour),
+			wantAction:          ActionBlocked,
+			wantProblemContains: "trust bundle ns/root-bundle is not available",
+		},
+		{
+			name:       "trust bundle with a corrupt block keeps a usable leaf",
+			spec:       routineLeaf,
+			obs:        observe(routineLeaf, todaysLeafSecret, s1Secret, s1CorruptBundle, resolved),
+			now:        at(time.Hour),
+			wantAction: ActionKeep,
+		},
+		{
+			name:               "trust bundle with a corrupt block still lets a trigger issue",
+			spec:               routineLeaf,
+			obs:                observe(routineLeaf, todaysLeafSecret, s1Secret, s1CorruptBundle, resolved),
+			now:                at(6 * time.Hour),
+			wantAction:         ActionIssue,
+			wantReasonContains: "older than the renewal age",
+			wantKeys:           p256,
+		},
+		{
+			name:                "trust bundle holding no parsable certificate",
+			spec:                routineLeaf,
+			obs:                 observe(routineLeaf, todaysLeafSecret, s1Secret, garbageBundle, resolved),
 			now:                 at(time.Hour),
 			wantAction:          ActionBlocked,
 			wantProblemContains: "trust bundle ns/root-bundle is not available",
