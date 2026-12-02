@@ -140,13 +140,15 @@ func (c *certificateController) sync(ctx context.Context, syncCtx factory.SyncCo
 // reconcile observes, plans and applies once. A non-nil error requeues the
 // sync; the Outcome is what to report.
 func (c *certificateController) reconcile(ctx context.Context, syncCtx factory.SyncContext) (Outcome, error) {
-	now := c.deps.Clock.Now()
 	recorder := syncCtx.Recorder()
 
 	obs, err := c.observe(ctx)
 	if err != nil {
 		return Outcome{Degraded: err}, err
 	}
+	// Read the clock after observing, so every object judged was observed at
+	// or before now.
+	now := c.deps.Clock.Now()
 	plan := certlifecycle.PlanCertificate(c.spec, obs, now)
 
 	waiting, problem := "", ""
