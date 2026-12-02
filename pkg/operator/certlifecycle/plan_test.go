@@ -791,9 +791,9 @@ func TestPlanCertificateIssuerNotYetValid(t *testing.T) {
 	// Under clock skew the issuer inter is not valid yet. The existing leaf
 	// it issued fails verification, and so would a reissued one.
 	r := testpki.NewRoot(t, "r", planEpoch, 100*time.Hour)
-	inter := testpki.NewIntermediate(t, r, "inter", planEpoch.Add(2*time.Hour), 50*time.Hour)
+	interNotBefore := planEpoch.Add(2 * time.Hour)
+	inter := testpki.NewIntermediate(t, r, "inter", interNotBefore, 50*time.Hour)
 	leaf := testpki.NewLeaf(t, inter, pki.CertificateTypeServing, planEpoch, 10*time.Hour)
-	now := planEpoch.Add(time.Hour)
 
 	spec := testLeaf(ServingTemplate{Hostnames: StaticHostnames(testpki.LeafHostname)}, IssuedBy(testRoot(), testRootBundle()))
 	spec.Policy = Routine()
@@ -805,34 +805,54 @@ func TestPlanCertificateIssuerNotYetValid(t *testing.T) {
 		Hostnames:    observeHostnames(spec),
 		Gates:        ObserveGates(context.Background(), spec.Policy.Gates),
 	}
+	const reason = `issuer "inter" does not verify against trust bundle ns/root-bundle: certificate "inter" is not yet valid`
 
-	got := PlanCertificate(spec, obs, now)
-	if got.Action != ActionWait {
-		t.Fatalf("Action = %v, want Wait (reasons %q, waiting %+v, problem %v)", got.Action, got.Reasons, got.Waiting, got.Problem)
-	}
-	if want := []string{"chain does not verify against trust bundle"}; !reflect.DeepEqual(got.Reasons, want) {
-		t.Errorf("Reasons = %q, want %q", got.Reasons, want)
-	}
-	want := []GateResult{
+	testCases := []struct {
+		name          string
+		now           time.Time
+		wantRecheckAt time.Time
+	}{
 		{
-			Gate:      "IssuerTrusted",
-			Reason:    `issuer "inter" does not verify against trust bundle ns/root-bundle: certificate "inter" is not yet valid`,
-			RecheckAt: inter.Config.Certs[0].NotBefore,
+			name:          "within the tolerated clock skew the wait ends when inter becomes valid",
+			now:           interNotBefore.Add(-maxClockSkew),
+			wantRecheckAt: interNotBefore,
+		},
+		{
+			name: "beyond the tolerated clock skew the resync rechecks",
+			now:  interNotBefore.Add(-maxClockSkew - time.Second),
 		},
 	}
-	if !reflect.DeepEqual(got.Waiting, want) {
-		t.Errorf("Waiting = %+v, want %+v", got.Waiting, want)
-	}
-	// The wait ends when inter becomes valid, not on the next resync.
-	if wantAt := inter.Config.Certs[0].NotBefore; !got.RecheckAt.Equal(wantAt) {
-		t.Errorf("RecheckAt = %v, want %v", got.RecheckAt, wantAt)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PlanCertificate(spec, obs, tc.now)
+			if got.Action != ActionWait {
+				t.Fatalf("Action = %v, want Wait (reasons %q, waiting %+v, problem %v)", got.Action, got.Reasons, got.Waiting, got.Problem)
+			}
+			if want := []string{"chain does not verify against trust bundle"}; !reflect.DeepEqual(got.Reasons, want) {
+				t.Errorf("Reasons = %q, want %q", got.Reasons, want)
+			}
+			want := []GateResult{
+				{
+					Gate:      "IssuerTrusted",
+					Reason:    reason,
+					RecheckAt: tc.wantRecheckAt,
+				},
+			}
+			if !reflect.DeepEqual(got.Waiting, want) {
+				t.Errorf("Waiting = %+v, want %+v", got.Waiting, want)
+			}
+			if !got.RecheckAt.Equal(tc.wantRecheckAt) {
+				t.Errorf("RecheckAt = %v, want %v", got.RecheckAt, tc.wantRecheckAt)
+			}
+		})
 	}
 }
 
 func TestPlanCertificateLeafNotYetValid(t *testing.T) {
 	// Under clock skew a host whose clock is ahead wrote a leaf that is not
 	// valid yet here. Its key matches and its chain verifies from its
-	// NotBefore on, so it waits for that instead of being reissued.
+	// NotBefore on, so within the tolerated clock skew it waits for that
+	// instead of being reissued.
 	r := testpki.NewRoot(t, "r", planEpoch, 100*time.Hour)
 	other := testpki.NewRoot(t, "other", planEpoch, 100*time.Hour)
 	notBefore := planEpoch.Add(2 * time.Hour)
@@ -871,13 +891,27 @@ func TestPlanCertificateLeafNotYetValid(t *testing.T) {
 		wantRecheckAt time.Time
 	}{
 		{
-			name:          "waits for its NotBefore",
+			name:          "waits for its NotBefore within the tolerated clock skew",
 			obs:           observe(testpki.SecretFor(t, leaf)),
-			now:           planEpoch.Add(time.Hour),
+			now:           notBefore.Add(-maxClockSkew),
 			wantAction:    ActionWait,
 			wantReasons:   []string{"certificate is not yet valid"},
 			wantWaiting:   waiting,
 			wantRecheckAt: notBefore,
+		},
+		{
+			name:        "is unusable beyond the tolerated clock skew",
+			obs:         observe(testpki.SecretFor(t, leaf)),
+			now:         notBefore.Add(-maxClockSkew - time.Second),
+			wantAction:  ActionIssue,
+			wantReasons: []string{"certificate is not valid until 2030-01-01T02:00:00Z, beyond the tolerated clock skew"},
+		},
+		{
+			name:        "the unusable reason does not depend on now",
+			obs:         observe(testpki.SecretFor(t, leaf)),
+			now:         planEpoch,
+			wantAction:  ActionIssue,
+			wantReasons: []string{"certificate is not valid until 2030-01-01T02:00:00Z, beyond the tolerated clock skew"},
 		},
 		{
 			name:          "the waiting reason does not depend on now",
@@ -898,14 +932,14 @@ func TestPlanCertificateLeafNotYetValid(t *testing.T) {
 		{
 			name:        "a chain that would not verify at its NotBefore is unusable",
 			obs:         observe(testpki.SecretFor(t, untrustedLeaf)),
-			now:         planEpoch.Add(time.Hour),
+			now:         notBefore.Add(-time.Minute),
 			wantAction:  ActionIssue,
 			wantReasons: []string{"chain does not verify against trust bundle"},
 		},
 		{
 			name:        "a key that does not match is unusable",
 			obs:         observe(mismatchedKey),
-			now:         planEpoch.Add(time.Hour),
+			now:         notBefore.Add(-time.Minute),
 			wantAction:  ActionIssue,
 			wantReasons: []string{"key does not match certificate"},
 		},

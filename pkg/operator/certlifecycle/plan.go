@@ -109,10 +109,11 @@ type CertificatePlan struct {
 //     verify against that bundle either (its anchor is missing, or a
 //     certificate in its chain has expired or is not yet valid), because
 //     reissuing could not fix it, until the issuer becomes valid when it
-//     is not yet; and a certificate that is only not yet valid, whose chain
-//     verifies at its own NotBefore, waits (gate "CertificateValid") until
-//     then instead of being reissued, as happens when it was written by a
-//     host whose clock is ahead;
+//     is not yet valid by at most maxClockSkew; and a certificate that is
+//     only not yet valid, whose chain verifies at its own NotBefore, waits
+//     (gate "CertificateValid") until then instead of being reissued when
+//     that NotBefore is at most maxClockSkew ahead, as happens when it was
+//     written by a host whose clock is ahead;
 //   - otherwise the policy's triggers run, and none firing keeps the
 //     certificate;
 //   - a certificate whose issuer is itself about to be reissued for key
@@ -161,7 +162,12 @@ func PlanCertificate(spec Certificate, obs ObservedCertificate, now time.Time) C
 				// bundle would produce another chain that does not verify.
 				// A bundle or issuer update requeues the controller, and so
 				// does the issuer becoming valid when it is not yet.
-				waiting := issuerUntrusted(in.IssuerChain[0], refs.TrustedVia, describeVerifyError(err, now), notYetValidUntil(err, now))
+				recheckAt := notYetValidUntil(err, now)
+				if !withinClockSkew(recheckAt, now) {
+					// Clock skew does not explain it: leave it to the resync.
+					recheckAt = time.Time{}
+				}
+				waiting := issuerUntrusted(in.IssuerChain[0], refs.TrustedVia, describeVerifyError(err, now), recheckAt)
 				return CertificatePlan{
 					Action:    ActionWait,
 					Reasons:   []string{why},
@@ -170,6 +176,11 @@ func PlanCertificate(spec Certificate, obs ObservedCertificate, now time.Time) C
 				}
 			}
 			if leaf := in.Chain[0]; now.Before(leaf.NotBefore) && verifyAgainst(leaf, in.Chain[1:], trustedVia, leaf.NotBefore) == nil {
+				if !withinClockSkew(leaf.NotBefore, now) {
+					// Clock skew does not explain a NotBefore this far
+					// ahead, and clients would reject it until then.
+					return issue(spec, in, []string{fmt.Sprintf("certificate is not valid until %s, beyond the tolerated clock skew", leaf.NotBefore.UTC().Format(time.RFC3339))})
+				}
 				// Only the clock is in the way: a host whose clock is ahead
 				// wrote it. Reissuing would rotate it for nothing.
 				return CertificatePlan{
@@ -289,6 +300,16 @@ func issuerUntrusted(issuer *x509.Certificate, bundle ObjectRef, cause string, r
 		Reason:    fmt.Sprintf("issuer %q does not verify against trust bundle %s/%s: %s", issuer.Subject.CommonName, bundle.Namespace, bundle.Name, cause),
 		RecheckAt: recheckAt,
 	}
+}
+
+// maxClockSkew is the tolerated clock difference between writers: how far
+// ahead of now a NotBefore may be for the certificate to be waited for
+// instead of being treated as unusable.
+const maxClockSkew = 5 * time.Minute
+
+// withinClockSkew reports whether at is at most maxClockSkew after now.
+func withinClockSkew(at, now time.Time) bool {
+	return !at.After(now.Add(maxClockSkew))
 }
 
 // reasonNotYetValid is the reason of a plan that waits for a certificate
