@@ -500,7 +500,7 @@ func TestNewCertificatesWithNow(t *testing.T) {
 		}
 	}
 	opts := []CertificateOption{
-		WithNow(func() time.Time { return fixed }),
+		WithNow(fixed),
 		WithLifetime(time.Hour),
 	}
 
@@ -626,7 +626,7 @@ func TestCrossSignCAHonorsWithNow(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Add(10 * time.Hour)
-	x, err := CrossSignCA(newRoot, oldCA, WithNow(func() time.Time { return now }), WithLifetime(5*time.Hour))
+	x, err := CrossSignCA(newRoot, oldCA, WithNow(now), WithLifetime(5*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +674,7 @@ func TestCrossSignCARejectsSignerAndSubject(t *testing.T) {
 func TestCrossSignCARejectsExpiredPrevious(t *testing.T) {
 	start := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	oldRoot, err := NewSigningCertificate("old-root", ECDSAKeyPairGenerator{Curve: P256},
-		WithNow(func() time.Time { return start }),
+		WithNow(start),
 		WithLifetime(time.Hour),
 	)
 	if err != nil {
@@ -709,7 +709,7 @@ func TestCrossSignCARejectsExpiredPrevious(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			x, err := CrossSignCA(newRoot, oldCA, WithNow(func() time.Time { return tc.now }))
+			x, err := CrossSignCA(newRoot, oldCA, WithNow(tc.now))
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected an error, got a bridge valid %v to %v", x.NotBefore, x.NotAfter)

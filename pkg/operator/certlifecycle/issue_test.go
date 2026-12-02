@@ -138,7 +138,7 @@ func TestIssue(t *testing.T) {
 	m1 := testpki.NewRoot(t, "m1", issueEpoch, 100*time.Hour)
 	m2 := testpki.NewRoot(t, "m2", at(time.Hour), 100*time.Hour)
 	pathLenZeroBridge, err := crypto.CrossSignCA(m2.Config, m1,
-		crypto.WithNow(func() time.Time { return at(time.Hour) }),
+		crypto.WithNow(at(time.Hour)),
 		crypto.WithExtensions(func(c *x509.Certificate) error {
 			c.MaxPathLen = 0
 			c.MaxPathLenZero = true

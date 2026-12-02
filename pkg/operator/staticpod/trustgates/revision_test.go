@@ -28,7 +28,7 @@ func testRoot(t *testing.T, name string) *x509.Certificate {
 	ca, err := crypto.NewSigningCertificate(name,
 		crypto.ECDSAKeyPairGenerator{Curve: crypto.P256},
 		crypto.WithLifetime(24*time.Hour),
-		crypto.WithNow(func() time.Time { return now }),
+		crypto.WithNow(now),
 	)
 	if err != nil {
 		t.Fatal(err)

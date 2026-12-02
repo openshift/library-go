@@ -1,8 +1,8 @@
 // Package testpki mints deterministic certificates and Kubernetes objects for
 // certlifecycle tests.
 //
-// Every helper takes the time a certificate starts being valid and pins the
-// clock with crypto.WithNow, so results depend only on their arguments (and on
+// Every helper takes the time a certificate starts being valid and pins it
+// with crypto.WithNow, so results depend only on their arguments (and on
 // freshly generated keys). Times are encoded with one-second precision, so
 // pass second-aligned times when comparing them exactly.
 package testpki
@@ -48,7 +48,7 @@ func keys() crypto.KeyPairGenerator {
 func window(notBefore time.Time, lifetime time.Duration) []crypto.CertificateOption {
 	now := notBefore.Add(time.Second)
 	return []crypto.CertificateOption{
-		crypto.WithNow(func() time.Time { return now }),
+		crypto.WithNow(now),
 		crypto.WithLifetime(lifetime - time.Second),
 	}
 }
@@ -118,7 +118,7 @@ func NewLeaf(t testing.TB, issuer *crypto.CA, kind pki.CertificateType, notBefor
 // clamped to previous's.
 func Bridge(t testing.TB, next, previous *crypto.CA, now time.Time) *x509.Certificate {
 	t.Helper()
-	bridge, err := crypto.CrossSignCA(next.Config, previous, crypto.WithNow(func() time.Time { return now }))
+	bridge, err := crypto.CrossSignCA(next.Config, previous, crypto.WithNow(now))
 	if err != nil {
 		t.Fatalf("testpki: cross-signing: %v", err)
 	}
