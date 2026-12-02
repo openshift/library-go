@@ -47,8 +47,9 @@ type certificateController struct {
 // in spec.Secret current. It observes the owned Secret, the issuer's Secret
 // and trust bundle, and the inputs of the key sources (its own and its
 // issuer's), template and gates; it plans with certlifecycle.PlanCertificate,
-// issues with certlifecycle.Issue, and reports one <spec.Name>Degraded
-// condition through deps.Reporter.
+// issues with certlifecycle.Issue, and reports one
+// <spec.Name>CertificateDegraded condition (CertificateConditionType) through
+// deps.Reporter.
 func NewCertificateController(spec certlifecycle.Certificate, deps Dependencies) (factory.Controller, error) {
 	c, err := newCertificateController(spec, deps)
 	if err != nil {
@@ -116,7 +117,7 @@ func newCertificateController(spec certlifecycle.Certificate, deps Dependencies)
 		WithInformers(inputs...).
 		ResyncEvery(time.Minute).
 		WithSync(c.sync).
-		ToController(spec.Name+"Certificate", deps.Recorder)
+		ToController(certificateControllerName(spec), deps.Recorder)
 	return c, nil
 }
 
@@ -134,7 +135,7 @@ func eventFilter(spec certlifecycle.Certificate) factory.EventFilterFunc {
 
 func (c *certificateController) sync(ctx context.Context, syncCtx factory.SyncContext) error {
 	outcome, err := c.reconcile(ctx, syncCtx)
-	return report(ctx, c.deps.Reporter, c.spec.Name, "certificate", outcome, err)
+	return report(ctx, c.deps.Reporter, certificateControllerName(c.spec), outcome, err)
 }
 
 // reconcile observes, plans and applies once. A non-nil error requeues the

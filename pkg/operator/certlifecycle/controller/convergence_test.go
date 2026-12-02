@@ -324,14 +324,14 @@ func (e *convergenceEnv) checkNotDegraded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := []string{e.root.Name, e.bundle.Name}
+	types := []string{CertificateConditionType(e.root), TrustBundleConditionType(e.bundle)}
 	for _, l := range e.leaves {
-		names = append(names, l.Name)
+		types = append(types, CertificateConditionType(l))
 	}
-	for _, name := range names {
-		c := v1helpers.FindOperatorCondition(status.Conditions, name+"Degraded")
+	for _, typ := range types {
+		c := v1helpers.FindOperatorCondition(status.Conditions, typ)
 		if c == nil || c.Status != operatorv1.ConditionFalse {
-			t.Errorf("condition %sDegraded = %+v, want False", name, c)
+			t.Errorf("condition %s = %+v, want False", typ, c)
 		}
 	}
 }

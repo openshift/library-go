@@ -18,9 +18,40 @@ type Outcome struct {
 	Waiting []certlifecycle.GateResult
 }
 
-// StatusReporter records an Outcome as the <name>Degraded condition.
+// CertificateConditionType returns the operator condition type the
+// controller for spec writes: <spec.Name>CertificateDegraded, after the
+// controller's name. Operators use it to remove the conditions of
+// controllers they no longer run.
+func CertificateConditionType(spec certlifecycle.Certificate) string {
+	return conditionType(certificateControllerName(spec))
+}
+
+// TrustBundleConditionType returns the operator condition type the
+// controller for spec writes: <spec.Name>TrustBundleDegraded, after the
+// controller's name. Operators use it to remove the conditions of
+// controllers they no longer run.
+func TrustBundleConditionType(spec certlifecycle.TrustBundle) string {
+	return conditionType(trustBundleControllerName(spec))
+}
+
+func certificateControllerName(spec certlifecycle.Certificate) string {
+	return spec.Name + "Certificate"
+}
+
+func trustBundleControllerName(spec certlifecycle.TrustBundle) string {
+	return spec.Name + "TrustBundle"
+}
+
+// conditionType is the Degraded condition type of the controller named
+// controllerName.
+func conditionType(controllerName string) string {
+	return controllerName + "Degraded"
+}
+
+// StatusReporter records an Outcome as the Degraded condition of the
+// controller named controllerName: <controllerName>Degraded.
 type StatusReporter interface {
-	Report(ctx context.Context, name string, o Outcome) error
+	Report(ctx context.Context, controllerName string, o Outcome) error
 }
 
 type staticPodReporter struct {
@@ -32,8 +63,8 @@ func NewStaticPodConditionReporter(c v1helpers.StaticPodOperatorClient) StatusRe
 	return staticPodReporter{client: c}
 }
 
-func (r staticPodReporter) Report(ctx context.Context, name string, o Outcome) error {
-	_, _, err := v1helpers.UpdateStaticPodStatus(ctx, r.client, v1helpers.UpdateStaticPodConditionFn(condition(name, o)))
+func (r staticPodReporter) Report(ctx context.Context, controllerName string, o Outcome) error {
+	_, _, err := v1helpers.UpdateStaticPodStatus(ctx, r.client, v1helpers.UpdateStaticPodConditionFn(condition(controllerName, o)))
 	return err
 }
 
@@ -46,15 +77,15 @@ func NewOperatorConditionReporter(c v1helpers.OperatorClient) StatusReporter {
 	return operatorReporter{client: c}
 }
 
-func (r operatorReporter) Report(ctx context.Context, name string, o Outcome) error {
-	_, _, err := v1helpers.UpdateStatus(ctx, r.client, v1helpers.UpdateConditionFn(condition(name, o)))
+func (r operatorReporter) Report(ctx context.Context, controllerName string, o Outcome) error {
+	_, _, err := v1helpers.UpdateStatus(ctx, r.client, v1helpers.UpdateConditionFn(condition(controllerName, o)))
 	return err
 }
 
-func condition(name string, o Outcome) operatorv1.OperatorCondition {
+func condition(controllerName string, o Outcome) operatorv1.OperatorCondition {
 	if o.Degraded != nil {
 		return operatorv1.OperatorCondition{
-			Type:    name + "Degraded",
+			Type:    conditionType(controllerName),
 			Status:  operatorv1.ConditionTrue,
 			Reason:  "RotationError",
 			Message: o.Degraded.Error(),
@@ -65,7 +96,7 @@ func condition(name string, o Outcome) operatorv1.OperatorCondition {
 		waiting = append(waiting, w.Gate+": "+w.Reason)
 	}
 	return operatorv1.OperatorCondition{
-		Type:    name + "Degraded",
+		Type:    conditionType(controllerName),
 		Status:  operatorv1.ConditionFalse,
 		Reason:  "AsExpected",
 		Message: strings.Join(waiting, "; "),

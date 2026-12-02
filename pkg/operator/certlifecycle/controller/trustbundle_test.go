@@ -81,7 +81,7 @@ func (e *bundleTestEnv) condition(t *testing.T) *operatorv1.OperatorCondition {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v1helpers.FindOperatorCondition(status.Conditions, e.ctrl.spec.Name+"Degraded")
+	return v1helpers.FindOperatorCondition(status.Conditions, TrustBundleConditionType(e.ctrl.spec))
 }
 
 func (e *bundleTestEnv) configMap(t *testing.T, ref certlifecycle.ObjectRef) *corev1.ConfigMap {
@@ -612,7 +612,7 @@ func TestTrustBundleControllerConflictKeepsCondition(t *testing.T) {
 	existing := placedBundle(testpki.BundleFor(t, s1.Config.Certs[0]), spec.ConfigMap)
 	env := newBundleTestEnv(t, spec, epoch.Add(2*time.Hour), source, existing)
 	previous := operatorv1.OperatorCondition{
-		Type:    spec.Name + "Degraded",
+		Type:    TrustBundleConditionType(spec),
 		Status:  operatorv1.ConditionTrue,
 		Reason:  "RotationError",
 		Message: "previous failure",

@@ -165,7 +165,7 @@ func (e *testEnv) condition(t *testing.T) *operatorv1.OperatorCondition {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v1helpers.FindOperatorCondition(status.Conditions, e.ctrl.spec.Name+"Degraded")
+	return v1helpers.FindOperatorCondition(status.Conditions, CertificateConditionType(e.ctrl.spec))
 }
 
 func (e *testEnv) secret(t *testing.T, ref certlifecycle.ObjectRef) *corev1.Secret {
@@ -1178,7 +1178,7 @@ func TestCertificateControllerConflictKeepsCondition(t *testing.T) {
 	// Past RenewAfter, so the signer is reissued with an Update.
 	env := newTestEnv(t, spec, epoch.Add(60*time.Hour), existing)
 	previous := operatorv1.OperatorCondition{
-		Type:    spec.Name + "Degraded",
+		Type:    CertificateConditionType(spec),
 		Status:  operatorv1.ConditionTrue,
 		Reason:  "RotationError",
 		Message: "previous failure",

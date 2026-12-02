@@ -37,8 +37,9 @@ type trustBundleController struct {
 // NewTrustBundleController returns a controller that keeps the CA bundle in
 // spec.ConfigMap current. It observes the owned ConfigMap and the Secret of
 // every trusted certificate, plans with certlifecycle.PlanTrustBundle, and
-// reports one <spec.Name>Degraded condition through deps.Reporter. It never
-// writes an empty bundle or one missing a current source certificate.
+// reports one <spec.Name>TrustBundleDegraded condition
+// (TrustBundleConditionType) through deps.Reporter. It never writes an empty
+// bundle or one missing a current source certificate.
 func NewTrustBundleController(spec certlifecycle.TrustBundle, deps Dependencies) (factory.Controller, error) {
 	c, err := newTrustBundleController(spec, deps)
 	if err != nil {
@@ -79,7 +80,7 @@ func newTrustBundleController(spec certlifecycle.TrustBundle, deps Dependencies)
 		WithFilteredEventsInformers(bundleEventFilter(spec), watched.informers...).
 		ResyncEvery(time.Minute).
 		WithSync(c.sync).
-		ToController(spec.Name+"TrustBundle", deps.Recorder)
+		ToController(trustBundleControllerName(spec), deps.Recorder)
 	return c, nil
 }
 
@@ -95,7 +96,7 @@ func bundleEventFilter(spec certlifecycle.TrustBundle) factory.EventFilterFunc {
 
 func (c *trustBundleController) sync(ctx context.Context, syncCtx factory.SyncContext) error {
 	outcome, err := c.reconcile(ctx, syncCtx.Recorder())
-	return report(ctx, c.deps.Reporter, c.spec.Name, "trust bundle", outcome, err)
+	return report(ctx, c.deps.Reporter, trustBundleControllerName(c.spec), outcome, err)
 }
 
 // reconcile observes, plans and applies once. A non-nil error requeues the

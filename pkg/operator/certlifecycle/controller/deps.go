@@ -21,7 +21,8 @@ type Dependencies struct {
 	// Clock is required so time is injectable and never read implicitly.
 	Clock    clock.PassiveClock
 	Recorder events.Recorder
-	// Reporter writes one <Name>Degraded condition per object.
+	// Reporter writes one Degraded condition per controller, named after the
+	// controller (CertificateConditionType, TrustBundleConditionType).
 	Reporter StatusReporter
 }
 

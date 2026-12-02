@@ -91,20 +91,20 @@ func objectFilter(secrets, configMaps []certlifecycle.ObjectRef) factory.EventFi
 	return filter
 }
 
-// report records outcome for the object called name and returns the sync
-// error: err, joined with any reporting failure.
+// report records outcome as the condition of the controller named
+// controllerName and returns the sync error: err, joined with any reporting failure.
 //
 // A requeue request (a write conflict) is returned without reporting: it
 // says nothing about the object, so the condition of the last sync stands.
-func report(ctx context.Context, reporter StatusReporter, name, kind string, outcome Outcome, err error) error {
+func report(ctx context.Context, reporter StatusReporter, controllerName string, outcome Outcome, err error) error {
 	if errors.Is(err, factory.SyntheticRequeueError) {
 		return err
 	}
-	reportErr := reporter.Report(ctx, name, outcome)
+	reportErr := reporter.Report(ctx, controllerName, outcome)
 	if reportErr == nil {
 		return err
 	}
-	reportErr = fmt.Errorf("reporting status of %s %q: %w", kind, name, reportErr)
+	reportErr = fmt.Errorf("reporting status of %s: %w", controllerName, reportErr)
 	if err == nil {
 		return reportErr
 	}
