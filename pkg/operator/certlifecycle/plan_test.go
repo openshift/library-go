@@ -845,3 +845,110 @@ func TestPlanCertificateNonCanonicalIPsDoNotDrift(t *testing.T) {
 		t.Errorf("Action after issuance = %v, want Keep (reasons %q)", got.Action, got.Reasons)
 	}
 }
+
+func TestPlanCertificateWaitsForIssuerKeyDrift(t *testing.T) {
+	// The issuer and its leaf both carry P-256 keys. A profile that asks for
+	// RSA makes both drift; the leaf must wait for its issuer instead of
+	// issuing once now and again after the issuer rotates.
+	root := testpki.NewRoot(t, "root", planEpoch, 100*time.Hour)
+	leaf := testpki.NewLeaf(t, root, pki.CertificateTypeServing, planEpoch, 10*time.Hour)
+	now := planEpoch.Add(time.Hour)
+
+	rsa := crypto.RSAKeyPairGenerator{Bits: 2048}
+	p256 := crypto.ECDSAKeyPairGenerator{Curve: crypto.P256}
+
+	leafIssuedBy := func(issuerPolicy Policy) Certificate {
+		issuer := testRoot()
+		issuer.Policy = issuerPolicy
+		spec := testLeaf(ServingTemplate{Hostnames: StaticHostnames(testpki.LeafHostname)}, IssuedBy(issuer, testRootBundle()))
+		spec.Policy = Routine()
+		return spec
+	}
+	routineIssuer := leafIssuedBy(Routine())
+	observed := func(spec Certificate, secret *corev1.Secret, issuerKeys KeyResolution) ObservedCertificate {
+		return ObservedCertificate{
+			Secret:       secret,
+			IssuerSecret: testpki.SecretFor(t, root.Config),
+			TrustedVia:   testpki.BundleFor(t, root.Config.Certs[0]),
+			Keys:         KeyResolution{Generator: rsa},
+			IssuerKeys:   issuerKeys,
+			Hostnames:    observeHostnames(spec),
+			Gates:        ObserveGates(context.Background(), spec.Policy.Gates),
+		}
+	}
+
+	testCases := []struct {
+		name               string
+		spec               Certificate
+		obs                ObservedCertificate
+		wantAction         Action
+		wantReasonContains string
+		wantWaiting        []GateResult
+	}{
+		{
+			name:               "issuer key drifts too: wait for the issuer",
+			spec:               routineIssuer,
+			obs:                observed(routineIssuer, testpki.SecretFor(t, leaf), KeyResolution{Generator: rsa}),
+			wantAction:         ActionWait,
+			wantReasonContains: "key does not match the PKI profile",
+			wantWaiting: []GateResult{
+				{
+					Gate:   "IssuerPending",
+					Reason: "issuer ns/root will be reissued: key does not match the PKI profile: " + rsa.Matches(root.Config.Certs[0].PublicKey).Error(),
+				},
+			},
+		},
+		{
+			name:               "issuer key matches its profile",
+			spec:               routineIssuer,
+			obs:                observed(routineIssuer, testpki.SecretFor(t, leaf), KeyResolution{Generator: p256}),
+			wantAction:         ActionIssue,
+			wantReasonContains: "key does not match the PKI profile",
+		},
+		{
+			name:               "issuer keys unknown",
+			spec:               routineIssuer,
+			obs:                observed(routineIssuer, testpki.SecretFor(t, leaf), KeyResolution{}),
+			wantAction:         ActionIssue,
+			wantReasonContains: "key does not match the PKI profile",
+		},
+		{
+			name:               "issuer keys failed to resolve",
+			spec:               routineIssuer,
+			obs:                observed(routineIssuer, testpki.SecretFor(t, leaf), KeyResolution{Err: errors.New("pki boom")}),
+			wantAction:         ActionIssue,
+			wantReasonContains: "key does not match the PKI profile",
+		},
+		{
+			name:               "unusable leaf never waits for its issuer",
+			spec:               routineIssuer,
+			obs:                observed(routineIssuer, nil, KeyResolution{Generator: rsa}),
+			wantAction:         ActionIssue,
+			wantReasonContains: "secret doesn't exist",
+		},
+		{
+			name:               "issuer policy without KeyDrift",
+			spec:               leafIssuedBy(Routine().Without(KeyDrift())),
+			obs:                observed(leafIssuedBy(Routine().Without(KeyDrift())), testpki.SecretFor(t, leaf), KeyResolution{Generator: rsa}),
+			wantAction:         ActionIssue,
+			wantReasonContains: "key does not match the PKI profile",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PlanCertificate(tc.spec, tc.obs, now)
+			if got.Action != tc.wantAction {
+				t.Fatalf("Action = %v, want %v (reasons %q, waiting %+v, problem %v)", got.Action, tc.wantAction, got.Reasons, got.Waiting, got.Problem)
+			}
+			if !strings.Contains(strings.Join(got.Reasons, "\n"), tc.wantReasonContains) {
+				t.Errorf("Reasons = %q, want one containing %q", got.Reasons, tc.wantReasonContains)
+			}
+			if !reflect.DeepEqual(got.Waiting, tc.wantWaiting) {
+				t.Errorf("Waiting = %+v, want %+v", got.Waiting, tc.wantWaiting)
+			}
+			if !got.RecheckAt.IsZero() {
+				t.Errorf("RecheckAt = %v, want zero", got.RecheckAt)
+			}
+		})
+	}
+}

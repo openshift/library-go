@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"crypto/x509"
 	"fmt"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	clocktesting "k8s.io/utils/clock/testing"
 
+	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
 	operatorv1 "github.com/openshift/api/operator/v1"
 
 	"github.com/openshift/library-go/pkg/controller/factory"
@@ -35,6 +37,10 @@ type convergenceEnv struct {
 	recorder  events.InMemoryRecorder
 	operator  v1helpers.OperatorClient
 
+	// profile is the PKI profile every certificate's keys resolve from.
+	// Assigning through it changes the profile for the next sync.
+	profile *configv1alpha1.PKIProfile
+
 	root   certlifecycle.Certificate
 	bundle certlifecycle.TrustBundle
 	leaves []certlifecycle.Certificate
@@ -51,6 +57,7 @@ func newConvergenceEnv(t *testing.T) *convergenceEnv {
 	t.Helper()
 	profile := pki.DefaultPKIProfile()
 	keys := certlifecycle.ProfileKeys(pki.NewStaticPKIProfileProvider(&profile), "test")
+	// The informers never see the profile: syncs read it directly.
 
 	root := certlifecycle.Certificate{
 		Name:     "ConvergenceRoot",
@@ -106,6 +113,7 @@ func newConvergenceEnv(t *testing.T) *convergenceEnv {
 		informers: informers,
 		recorder:  recorder,
 		operator:  operator,
+		profile:   &profile,
 		root:      root,
 		bundle:    bundle,
 		leaves: []certlifecycle.Certificate{
@@ -419,4 +427,80 @@ func TestConvergence(t *testing.T) {
 	if writes := env.converge(t); len(writes) != 0 {
 		t.Errorf("writes after convergence = %v, want none", writes)
 	}
+}
+
+func TestConvergencePKIProfileChangeIssuesLeavesOnce(t *testing.T) {
+	env := newConvergenceEnv(t)
+	env.converge(t)
+	oldRoot := env.chain(t, env.root.Secret)[0]
+
+	// Switch every certificate type from ECDSA to RSA while nothing is due.
+	// The root drifts and rotates; the leaves drift too, but must wait for
+	// the root instead of issuing once under it and again after it rotates.
+	env.clock.SetTime(epoch.Add(30 * time.Minute))
+	rsaKey := configv1alpha1.KeyConfig{
+		Algorithm: configv1alpha1.KeyAlgorithmRSA,
+		RSA:       configv1alpha1.RSAKeyConfig{KeySize: 2048},
+	}
+	*env.profile = configv1alpha1.PKIProfile{
+		Defaults:           configv1alpha1.DefaultCertificateConfig{Key: rsaKey},
+		SignerCertificates: configv1alpha1.CertificateConfig{Key: rsaKey},
+	}
+
+	// The leaves see the profile change before the root has rotated, as
+	// they do on a cluster where every controller reacts to the same PKI
+	// event: sync them first, then converge.
+	before := len(env.client.Actions())
+	waitingBefore := env.countEvents("CertificateWaiting")
+	leafSyncs := map[string]bool{}
+	for _, l := range env.leaves {
+		leafSyncs[l.Name] = true
+	}
+	for _, s := range env.syncs {
+		if !leafSyncs[s.name] {
+			continue
+		}
+		if err := s.sync(context.Background()); err != nil && err != factory.SyntheticRequeueError {
+			t.Fatalf("sync %s: %v", s.name, err)
+		}
+	}
+	if got := env.countEvents("CertificateWaiting") - waitingBefore; got != len(env.leaves) {
+		t.Errorf("CertificateWaiting events before the root rotates = %d, want one per leaf", got)
+	}
+	env.waitForInformers(t)
+	env.converge(t)
+	var writes []writeRecord
+	for _, a := range writeActions(env.client.Actions()[before:]) {
+		writes = append(writes, writeRecord{verb: a.GetVerb(), resource: a.GetResource().Resource, namespace: a.GetNamespace(), name: objectName(a)})
+	}
+
+	if got := writesTo(writes, env.root.Secret); len(got) != 1 {
+		t.Fatalf("root writes = %v, want exactly one", got)
+	}
+	newRoot := env.chain(t, env.root.Secret)[0]
+	if newRoot.Equal(oldRoot) {
+		t.Fatal("root was not reissued")
+	}
+	if _, ok := newRoot.PublicKey.(*rsa.PublicKey); !ok {
+		t.Errorf("new root key is %T, want RSA", newRoot.PublicKey)
+	}
+	for _, l := range env.leaves {
+		if got := writesTo(writes, l.Secret); len(got) != 1 {
+			t.Errorf("leaf %s writes = %v, want exactly one", l.Name, got)
+		}
+		if key := env.chain(t, l.Secret)[0].PublicKey; !isRSA(key) {
+			t.Errorf("leaf %s key is %T, want RSA", l.Name, key)
+		}
+	}
+	env.verifyLeaves(t, newRoot)
+	env.checkNotDegraded(t)
+
+	if writes := env.converge(t); len(writes) != 0 {
+		t.Errorf("writes after convergence = %v, want none", writes)
+	}
+}
+
+func isRSA(key any) bool {
+	_, ok := key.(*rsa.PublicKey)
+	return ok
 }

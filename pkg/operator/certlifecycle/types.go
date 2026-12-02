@@ -76,6 +76,17 @@ func (c Certificate) IssuerRefs() (IssuerRefs, bool) {
 	return IssuerRefs{Secret: ib.secret, TrustedVia: ib.trustedVia}, true
 }
 
+// IssuerSpec returns the spec of the certificate's issuer, as passed to
+// IssuedBy. It returns false when the certificate is self-signed or has no
+// issuer.
+func (c Certificate) IssuerSpec() (Certificate, bool) {
+	ib, ok := c.Issuer.(issuedBy)
+	if !ok || ib.spec == nil {
+		return Certificate{}, false
+	}
+	return *ib.spec, true
+}
+
 // TemplateInputs returns the extra resources the certificate's template is
 // derived from (the hostname source's informers for serving and peer
 // templates). It returns nil for other templates.

@@ -24,6 +24,10 @@ type certificateController struct {
 	deps   Dependencies
 	refs   certlifecycle.IssuerRefs
 	issued bool
+	// issuer is the issuer's spec, when issued and the issuer has a key
+	// source. Its keys tell the planner whether the issuer is about to be
+	// reissued.
+	issuer *certlifecycle.Certificate
 
 	secrets    corev1listers.SecretNamespaceLister
 	issuers    corev1listers.SecretNamespaceLister
@@ -41,9 +45,10 @@ type certificateController struct {
 
 // NewCertificateController returns a controller that keeps the certificate
 // in spec.Secret current. It observes the owned Secret, the issuer's Secret
-// and trust bundle, and the inputs of the key source, template and gates; it
-// plans with certlifecycle.PlanCertificate, issues with certlifecycle.Issue,
-// and reports one <spec.Name>Degraded condition through deps.Reporter.
+// and trust bundle, and the inputs of the key sources (its own and its
+// issuer's), template and gates; it plans with certlifecycle.PlanCertificate,
+// issues with certlifecycle.Issue, and reports one <spec.Name>Degraded
+// condition through deps.Reporter.
 func NewCertificateController(spec certlifecycle.Certificate, deps Dependencies) (factory.Controller, error) {
 	c, err := newCertificateController(spec, deps)
 	if err != nil {
@@ -80,6 +85,9 @@ func newCertificateController(spec certlifecycle.Certificate, deps Dependencies)
 	}
 
 	c := &certificateController{spec: spec, deps: deps, refs: refs, issued: issued}
+	if issuer, ok := spec.IssuerSpec(); issued && ok && issuer.Keys != nil {
+		c.issuer = &issuer
+	}
 
 	watched := newWatches(deps.Informers)
 	c.secrets = watched.secrets(spec.Secret.Namespace)
@@ -88,11 +96,14 @@ func newCertificateController(spec certlifecycle.Certificate, deps Dependencies)
 		c.trustedVia = watched.configMaps(refs.TrustedVia.Namespace)
 	}
 
-	// The key source, template and gate inputs are not filtered: their
-	// objects are not owned by this controller and any change to them may
-	// change the plan.
+	// The key source (the certificate's and its issuer's), template and gate
+	// inputs are not filtered: their objects are not owned by this controller
+	// and any change to them may change the plan.
 	var inputs []factory.Informer
 	inputs = append(inputs, spec.Keys.Inputs()...)
+	if c.issuer != nil {
+		inputs = append(inputs, c.issuer.Keys.Inputs()...)
+	}
 	inputs = append(inputs, spec.TemplateInputs()...)
 	for _, g := range spec.Policy.Gates {
 		if g != nil {
@@ -197,6 +208,10 @@ func (c *certificateController) observe(ctx context.Context) (certlifecycle.Obse
 	}
 	gen, keyErr := c.spec.Keys.Resolve(c.spec.CertificateType())
 	obs.Keys = certlifecycle.KeyResolution{Generator: gen, Err: keyErr}
+	if c.issuer != nil {
+		gen, keyErr := c.issuer.Keys.Resolve(c.issuer.CertificateType())
+		obs.IssuerKeys = certlifecycle.KeyResolution{Generator: gen, Err: keyErr}
+	}
 	obs.Hostnames = observeHostnames(c.spec.Template)
 	obs.Gates = certlifecycle.ObserveGates(ctx, c.spec.Policy.Gates)
 	return obs, nil
