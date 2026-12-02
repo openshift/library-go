@@ -424,6 +424,62 @@ func TestCertificateControllerKeepRequeuesAtNextTransition(t *testing.T) {
 	}
 }
 
+func TestCertificateControllerWaitingEventText(t *testing.T) {
+	issuerRefs, _ := testServingSpec(certlifecycle.Routine()).IssuerRefs()
+	s1 := testpki.NewRoot(t, "s1", epoch, 100*time.Hour)
+	s2 := testpki.NewRoot(t, "s2", epoch.Add(4*time.Hour), 100*time.Hour)
+	leaf := testpki.NewLeaf(t, s1, pki.CertificateTypeServing, epoch, 10*time.Hour)
+	// futureLeaf was written by a host whose clock is a minute ahead.
+	futureLeaf := testpki.NewLeaf(t, s1, pki.CertificateTypeServing, epoch.Add(time.Hour), 10*time.Hour)
+
+	testCases := []struct {
+		name    string
+		leaf    *crypto.TLSCertificateConfig
+		issuer  *crypto.CA
+		bundle  []*x509.Certificate
+		now     time.Time
+		message string
+	}{
+		{
+			name:    "a fired trigger says why the certificate should be reissued",
+			leaf:    leaf,
+			issuer:  s2,
+			bundle:  []*x509.Certificate{s1.Config.Certs[0], s2.Config.Certs[0]},
+			now:     epoch.Add(4*time.Hour + 10*time.Minute),
+			message: "Certificate target-ns/serving should be reissued (certificate was not signed by the current issuer: ",
+		},
+		{
+			name:    "a certificate that is not valid yet is only waiting",
+			leaf:    futureLeaf,
+			issuer:  s1,
+			bundle:  []*x509.Certificate{s1.Config.Certs[0]},
+			now:     epoch.Add(time.Hour - time.Minute),
+			message: `Certificate target-ns/serving is waiting: CertificateValid: certificate "leaf.test" is not valid before 2030-01-01T01:00:00Z`,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testServingSpec(certlifecycle.Routine())
+			leafSecret := placed(testpki.SecretFor(t, tc.leaf), spec.Secret)
+			leafSecret.Labels, leafSecret.Annotations = certlifecycle.CertificateMetadata(spec, tc.leaf.Certs[0])
+			issuerSecret := placed(testpki.SecretFor(t, tc.issuer.Config), issuerRefs.Secret)
+			bundle := placedBundle(testpki.BundleFor(t, tc.bundle...), issuerRefs.TrustedVia)
+
+			env := newTestEnv(t, spec, tc.now, leafSecret, issuerSecret, bundle)
+			if err := env.sync(t); err != nil {
+				t.Fatal(err)
+			}
+			events := env.events("CertificateWaiting")
+			if len(events) != 1 {
+				t.Fatalf("CertificateWaiting events = %d, want 1", len(events))
+			}
+			if got := events[0].Message; !strings.HasPrefix(got, tc.message) {
+				t.Errorf("message = %q, want prefix %q", got, tc.message)
+			}
+		})
+	}
+}
+
 func TestRecoveryControllerLeavesUsableCertAlone(t *testing.T) {
 	spec := testServingSpec(certlifecycle.Recovery())
 	spec.Name = "TestServingRecovery"

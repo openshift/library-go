@@ -178,8 +178,13 @@ func (c *certificateController) reconcile(ctx context.Context, syncCtx factory.S
 
 	case certlifecycle.ActionWait:
 		if waitingChanged {
-			recorder.Eventf("CertificateWaiting", "Certificate %s should be reissued (%s) but is waiting: %s",
-				c.secretName(), strings.Join(plan.Reasons, "; "), waiting)
+			if len(plan.Reasons) == 0 {
+				// Nothing asked for a reissue: the certificate is only waiting.
+				recorder.Eventf("CertificateWaiting", "Certificate %s is waiting: %s", c.secretName(), waiting)
+			} else {
+				recorder.Eventf("CertificateWaiting", "Certificate %s should be reissued (%s) but is waiting: %s",
+					c.secretName(), strings.Join(plan.Reasons, "; "), waiting)
+			}
 		}
 		requeueAt(syncCtx, plan.RecheckAt, now)
 		if outcome, err := c.reconcileMetadata(ctx, obs.Secret); err != nil {

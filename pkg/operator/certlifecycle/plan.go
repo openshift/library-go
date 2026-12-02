@@ -50,7 +50,8 @@ const (
 	// ActionKeep leaves the certificate as it is.
 	ActionKeep Action = iota
 	// ActionWait means the certificate should be reissued but a gate is
-	// closed. It is not a failure.
+	// closed, or, with no Reasons, that it is usable but not valid yet. It
+	// is not a failure.
 	ActionWait
 	// ActionIssue issues a new certificate.
 	ActionIssue
@@ -77,7 +78,8 @@ func (a Action) String() string {
 type CertificatePlan struct {
 	Action Action
 	// Reasons are why the certificate should be reissued: the single reason
-	// it is unusable, or the reasons of the triggers that fired.
+	// it is unusable, or the reasons of the triggers that fired. It is empty
+	// when a certificate that is not valid yet waits for its NotBefore.
 	Reasons []string
 	// Waiting holds the closed gates when Action is ActionWait.
 	Waiting []GateResult
@@ -183,9 +185,9 @@ func PlanCertificate(spec Certificate, obs ObservedCertificate, now time.Time) C
 				}
 				// Only the clock is in the way: a host whose clock is ahead
 				// wrote it. Reissuing would rotate it for nothing.
+				// Nothing asks for a reissue, so there are no reasons.
 				return CertificatePlan{
 					Action:    ActionWait,
-					Reasons:   []string{reasonNotYetValid},
 					Waiting:   []GateResult{certificateNotYetValid(leaf)},
 					RecheckAt: leaf.NotBefore,
 				}
@@ -311,10 +313,6 @@ const maxClockSkew = 5 * time.Minute
 func withinClockSkew(at, now time.Time) bool {
 	return !at.After(now.Add(maxClockSkew))
 }
-
-// reasonNotYetValid is the reason of a plan that waits for a certificate
-// that is not valid yet but otherwise usable.
-const reasonNotYetValid = "certificate is not yet valid"
 
 // certificateNotYetValid is the waiting result of a certificate that is not
 // valid yet but whose chain verifies from its NotBefore on. The reason names
