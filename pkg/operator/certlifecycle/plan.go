@@ -105,7 +105,11 @@ type CertificatePlan struct {
 //     (gate "IssuerTrusted") while the issuer's own certificate does not
 //     verify against that bundle either (its anchor is missing, or a
 //     certificate in its chain has expired or is not yet valid), because
-//     reissuing could not fix it;
+//     reissuing could not fix it, until the issuer becomes valid when it
+//     is not yet; and a certificate that is only not yet valid, whose chain
+//     verifies at its own NotBefore, waits (gate "CertificateValid") until
+//     then instead of being reissued, as happens when it was written by a
+//     host whose clock is ahead;
 //   - otherwise the policy's triggers run, and none firing keeps the
 //     certificate;
 //   - a certificate whose issuer is itself about to be reissued for key
@@ -152,11 +156,24 @@ func PlanCertificate(spec Certificate, obs ObservedCertificate, now time.Time) C
 			if err := verifyAgainst(in.IssuerChain[0], in.IssuerChain[1:], trustedVia, now); err != nil {
 				// Reissuing from an issuer that does not verify against the
 				// bundle would produce another chain that does not verify.
-				// A bundle or issuer update requeues the controller.
+				// A bundle or issuer update requeues the controller, and so
+				// does the issuer becoming valid when it is not yet.
+				waiting := issuerUntrusted(in.IssuerChain[0], refs.TrustedVia, describeVerifyError(err, now), notYetValidUntil(err, now))
 				return CertificatePlan{
-					Action:  ActionWait,
-					Reasons: []string{why},
-					Waiting: []GateResult{issuerUntrusted(in.IssuerChain[0], refs.TrustedVia, describeVerifyError(err, now))},
+					Action:    ActionWait,
+					Reasons:   []string{why},
+					Waiting:   []GateResult{waiting},
+					RecheckAt: waiting.RecheckAt,
+				}
+			}
+			if leaf := in.Chain[0]; now.Before(leaf.NotBefore) && verifyAgainst(leaf, in.Chain[1:], trustedVia, leaf.NotBefore) == nil {
+				// Only the clock is in the way: a host whose clock is ahead
+				// wrote it. Reissuing would rotate it for nothing.
+				return CertificatePlan{
+					Action:    ActionWait,
+					Reasons:   []string{reasonNotYetValid},
+					Waiting:   []GateResult{certificateNotYetValid(leaf)},
+					RecheckAt: leaf.NotBefore,
 				}
 			}
 		}
@@ -261,11 +278,28 @@ func issuerPending(spec Certificate, issuerKeys KeyResolution, issuerChain []*x5
 // issuerUntrusted is the waiting result of a certificate whose chain does not
 // verify because its issuer does not verify against the trust bundle either.
 // cause must not depend on the current time: the controller dedups waiting
-// events on the reason.
-func issuerUntrusted(issuer *x509.Certificate, bundle ObjectRef, cause string) GateResult {
+// events on the reason. recheckAt is when a certificate that is not yet valid
+// becomes valid, or zero.
+func issuerUntrusted(issuer *x509.Certificate, bundle ObjectRef, cause string, recheckAt time.Time) GateResult {
 	return GateResult{
-		Gate:   "IssuerTrusted",
-		Reason: fmt.Sprintf("issuer %q does not verify against trust bundle %s/%s: %s", issuer.Subject.CommonName, bundle.Namespace, bundle.Name, cause),
+		Gate:      "IssuerTrusted",
+		Reason:    fmt.Sprintf("issuer %q does not verify against trust bundle %s/%s: %s", issuer.Subject.CommonName, bundle.Namespace, bundle.Name, cause),
+		RecheckAt: recheckAt,
+	}
+}
+
+// reasonNotYetValid is the reason of a plan that waits for a certificate
+// that is not valid yet but otherwise usable.
+const reasonNotYetValid = "certificate is not yet valid"
+
+// certificateNotYetValid is the waiting result of a certificate that is not
+// valid yet but whose chain verifies from its NotBefore on. The reason names
+// an absolute instant so that it does not change as time passes.
+func certificateNotYetValid(leaf *x509.Certificate) GateResult {
+	return GateResult{
+		Gate:      "CertificateValid",
+		Reason:    fmt.Sprintf("certificate %q is not valid before %s", leaf.Subject.CommonName, leaf.NotBefore.UTC().Format(time.RFC3339)),
+		RecheckAt: leaf.NotBefore,
 	}
 }
 

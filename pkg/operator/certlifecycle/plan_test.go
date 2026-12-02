@@ -724,12 +724,116 @@ func TestPlanCertificateIssuerNotYetValid(t *testing.T) {
 	}
 	want := []GateResult{
 		{
-			Gate:   "IssuerTrusted",
-			Reason: `issuer "inter" does not verify against trust bundle ns/root-bundle: certificate "inter" is not yet valid`,
+			Gate:      "IssuerTrusted",
+			Reason:    `issuer "inter" does not verify against trust bundle ns/root-bundle: certificate "inter" is not yet valid`,
+			RecheckAt: inter.Config.Certs[0].NotBefore,
 		},
 	}
 	if !reflect.DeepEqual(got.Waiting, want) {
 		t.Errorf("Waiting = %+v, want %+v", got.Waiting, want)
+	}
+	// The wait ends when inter becomes valid, not on the next resync.
+	if wantAt := inter.Config.Certs[0].NotBefore; !got.RecheckAt.Equal(wantAt) {
+		t.Errorf("RecheckAt = %v, want %v", got.RecheckAt, wantAt)
+	}
+}
+
+func TestPlanCertificateLeafNotYetValid(t *testing.T) {
+	// Under clock skew a host whose clock is ahead wrote a leaf that is not
+	// valid yet here. Its key matches and its chain verifies from its
+	// NotBefore on, so it waits for that instead of being reissued.
+	r := testpki.NewRoot(t, "r", planEpoch, 100*time.Hour)
+	other := testpki.NewRoot(t, "other", planEpoch, 100*time.Hour)
+	notBefore := planEpoch.Add(2 * time.Hour)
+	leaf := testpki.NewLeaf(t, r, pki.CertificateTypeServing, notBefore, 10*time.Hour)
+	untrustedLeaf := testpki.NewLeaf(t, other, pki.CertificateTypeServing, notBefore, 10*time.Hour)
+	mismatchedKey := testpki.SecretFor(t, leaf)
+	mismatchedKey.Data[corev1.TLSPrivateKeyKey] = testpki.SecretFor(t, untrustedLeaf).Data[corev1.TLSPrivateKeyKey]
+
+	spec := testLeaf(ServingTemplate{Hostnames: StaticHostnames(testpki.LeafHostname)}, IssuedBy(testRoot(), testRootBundle()))
+	spec.Policy = Routine().GatedBy(closedGate())
+	observe := func(secret *corev1.Secret) ObservedCertificate {
+		return ObservedCertificate{
+			Secret:       secret,
+			IssuerSecret: testpki.SecretFor(t, r.Config),
+			TrustedVia:   testpki.BundleFor(t, r.Config.Certs[0]),
+			Keys:         KeyResolution{Generator: crypto.ECDSAKeyPairGenerator{Curve: crypto.P256}},
+			Hostnames:    observeHostnames(spec),
+			Gates:        ObserveGates(context.Background(), spec.Policy.Gates),
+		}
+	}
+	waiting := []GateResult{
+		{
+			Gate:      "CertificateValid",
+			Reason:    `certificate "leaf.test" is not valid before 2030-01-01T02:00:00Z`,
+			RecheckAt: notBefore,
+		},
+	}
+
+	testCases := []struct {
+		name          string
+		obs           ObservedCertificate
+		now           time.Time
+		wantAction    Action
+		wantReasons   []string
+		wantWaiting   []GateResult
+		wantRecheckAt time.Time
+	}{
+		{
+			name:          "waits for its NotBefore",
+			obs:           observe(testpki.SecretFor(t, leaf)),
+			now:           planEpoch.Add(time.Hour),
+			wantAction:    ActionWait,
+			wantReasons:   []string{"certificate is not yet valid"},
+			wantWaiting:   waiting,
+			wantRecheckAt: notBefore,
+		},
+		{
+			name:          "the waiting reason does not depend on now",
+			obs:           observe(testpki.SecretFor(t, leaf)),
+			now:           notBefore.Add(-time.Second),
+			wantAction:    ActionWait,
+			wantReasons:   []string{"certificate is not yet valid"},
+			wantWaiting:   waiting,
+			wantRecheckAt: notBefore,
+		},
+		{
+			name:       "is kept once valid",
+			obs:        observe(testpki.SecretFor(t, leaf)),
+			now:        notBefore,
+			wantAction: ActionKeep,
+		},
+		{
+			name:        "a chain that would not verify at its NotBefore is unusable",
+			obs:         observe(testpki.SecretFor(t, untrustedLeaf)),
+			now:         planEpoch.Add(time.Hour),
+			wantAction:  ActionIssue,
+			wantReasons: []string{"chain does not verify against trust bundle"},
+		},
+		{
+			name:        "a key that does not match is unusable",
+			obs:         observe(mismatchedKey),
+			now:         planEpoch.Add(time.Hour),
+			wantAction:  ActionIssue,
+			wantReasons: []string{"key does not match certificate"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PlanCertificate(spec, tc.obs, tc.now)
+			if got.Action != tc.wantAction {
+				t.Fatalf("Action = %v, want %v (reasons %q, waiting %+v, problem %v)", got.Action, tc.wantAction, got.Reasons, got.Waiting, got.Problem)
+			}
+			if !reflect.DeepEqual(got.Reasons, tc.wantReasons) {
+				t.Errorf("Reasons = %q, want %q", got.Reasons, tc.wantReasons)
+			}
+			if !reflect.DeepEqual(got.Waiting, tc.wantWaiting) {
+				t.Errorf("Waiting = %+v, want %+v", got.Waiting, tc.wantWaiting)
+			}
+			if !got.RecheckAt.Equal(tc.wantRecheckAt) {
+				t.Errorf("RecheckAt = %v, want %v", got.RecheckAt, tc.wantRecheckAt)
+			}
+		})
 	}
 }
 
