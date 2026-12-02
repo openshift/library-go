@@ -128,15 +128,13 @@ func (c *trustBundleController) reconcile(ctx context.Context, recorder events.R
 	case certlifecycle.BundleWrite:
 		desired := c.desired(obs.ConfigMap)
 		desired.Data[certlifecycle.BundleDataKey] = plan.Data
-		labels, annos := certlifecycle.TrustBundleMetadata(c.spec)
-		switch {
-		case c.spec.Mode == certlifecycle.RoutineBundle:
+		if c.spec.Mode == certlifecycle.RoutineBundle || obs.ConfigMap == nil {
+			// A ConfigMap this write creates carries the full metadata in
+			// every mode: Recovery protects only the metadata of an existing
+			// object.
+			labels, annos := certlifecycle.TrustBundleMetadata(c.spec)
 			merge(&desired.Labels, labels)
 			merge(&desired.Annotations, annos)
-		case obs.ConfigMap == nil:
-			// Recovery leaves existing metadata alone, but a ConfigMap it
-			// creates still carries the contract label.
-			merge(&desired.Labels, contractLabel(labels))
 		}
 		if outcome, err := c.write(ctx, obs.ConfigMap, desired); err != nil {
 			return outcome, err

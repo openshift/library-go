@@ -137,12 +137,6 @@ func getOptional[T any](get func(string) (*T, error), name string) (*T, error) {
 	return obj, nil
 }
 
-// contractLabel returns only the managed-certificate-type label of labels,
-// the on-cluster contract label every created object carries.
-func contractLabel(labels map[string]string) map[string]string {
-	return map[string]string{certlifecycle.LabelManagedCertificateType: labels[certlifecycle.LabelManagedCertificateType]}
-}
-
 // merge sets every key of want in *dst and reports whether anything changed.
 // Keys of *dst absent from want are kept.
 func merge(dst *map[string]string, want map[string]string) bool {

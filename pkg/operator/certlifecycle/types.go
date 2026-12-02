@@ -102,7 +102,9 @@ type BundleMode int
 const (
 	// RoutineBundle is the default mode.
 	RoutineBundle BundleMode = iota
-	// RecoveryBundle is the mode used by recovery controllers.
+	// RecoveryBundle is the mode used by recovery controllers. It never
+	// changes the metadata of an existing ConfigMap; a ConfigMap it creates
+	// carries the full TrustBundleMetadata.
 	RecoveryBundle
 )
 

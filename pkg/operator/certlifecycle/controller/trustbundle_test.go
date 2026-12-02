@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -153,26 +154,27 @@ func TestTrustBundleControllerNeverWritesEmpty(t *testing.T) {
 
 func TestTrustBundleControllerCreatesBundle(t *testing.T) {
 	testCases := []struct {
-		name         string
-		mode         certlifecycle.BundleMode
-		wantMetadata bool
+		name string
+		mode certlifecycle.BundleMode
 	}{
 		{
-			name:         "routine writes metadata",
-			mode:         certlifecycle.RoutineBundle,
-			wantMetadata: true,
+			name: "routine writes the full metadata",
+			mode: certlifecycle.RoutineBundle,
 		},
 		{
-			name:         "recovery writes only the contract label",
-			mode:         certlifecycle.RecoveryBundle,
-			wantMetadata: false,
+			name: "recovery writes the full metadata on create",
+			mode: certlifecycle.RecoveryBundle,
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := testBundleSpec()
 			spec.Mode = tc.mode
-			spec.Ownership = certlifecycle.Ownership{Component: "test"}
+			spec.Ownership = certlifecycle.Ownership{
+				Component:   "test",
+				Description: "test bundle",
+				TestName:    "[sig-test] bundle",
+			}
 			s1 := testpki.NewRoot(t, "s1", epoch, 100*time.Hour)
 			source := placed(testpki.SecretFor(t, s1.Config), testSignerSpec().Secret)
 			env := newBundleTestEnv(t, spec, epoch.Add(time.Hour), source)
@@ -192,13 +194,9 @@ func TestTrustBundleControllerCreatesBundle(t *testing.T) {
 			if len(certs) != 1 || !certs[0].Equal(s1.Config.Certs[0]) {
 				t.Errorf("bundle holds %d certificates, want only s1", len(certs))
 			}
-			gotLabel := cm.Labels[certlifecycle.LabelManagedCertificateType]
-			gotComponent := cm.Annotations["openshift.io/owning-component"]
-			if tc.wantMetadata && (gotLabel != "ca-bundle" || gotComponent != "test") {
-				t.Errorf("metadata = %v %v, want ca-bundle label and owning component", cm.Labels, cm.Annotations)
-			}
-			if !tc.wantMetadata && (gotLabel != "ca-bundle" || len(cm.Labels) != 1 || len(cm.Annotations) != 0) {
-				t.Errorf("metadata = %v %v, want only the ca-bundle label", cm.Labels, cm.Annotations)
+			wantLabels, wantAnnos := certlifecycle.TrustBundleMetadata(spec)
+			if !reflect.DeepEqual(cm.Labels, wantLabels) || !reflect.DeepEqual(cm.Annotations, wantAnnos) {
+				t.Errorf("metadata = %v %v, want %v %v", cm.Labels, cm.Annotations, wantLabels, wantAnnos)
 			}
 			c := env.condition(t)
 			if c == nil || c.Status != operatorv1.ConditionFalse {
@@ -238,6 +236,44 @@ func TestTrustBundleControllerAddsRotatedSource(t *testing.T) {
 	updated := env.events("TrustBundleUpdated")
 	if len(updated) != 1 || !strings.Contains(updated[0].Message, "s2") || strings.Contains(updated[0].Message, "s1") {
 		t.Errorf("TrustBundleUpdated events = %v, want one naming only the added s2", updated)
+	}
+}
+
+func TestTrustBundleControllerRecoveryWritePreservesMetadata(t *testing.T) {
+	spec := testBundleSpec()
+	spec.Mode = certlifecycle.RecoveryBundle
+	spec.Ownership = certlifecycle.Ownership{
+		Component:   "test",
+		Description: "test bundle",
+	}
+	s1 := testpki.NewRoot(t, "s1", epoch, 100*time.Hour)
+	s2 := testpki.NewRoot(t, "s2", epoch.Add(time.Hour), 100*time.Hour)
+	source := placed(testpki.SecretFor(t, s2.Config), testSignerSpec().Secret)
+	existing := placedBundle(testpki.BundleFor(t, s1.Config.Certs[0]), spec.ConfigMap)
+	existing.Labels = map[string]string{"unrelated": "label"}
+	existing.Annotations = map[string]string{
+		"openshift.io/owning-component": "other",
+		"openshift.io/description":      "old description",
+	}
+	env := newBundleTestEnv(t, spec, epoch.Add(2*time.Hour), source, existing)
+
+	if err := env.sync(t); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := verbs(env.writes()); len(got) != 1 || got[0] != "update" {
+		t.Fatalf("writes = %v, want [update]", got)
+	}
+	cm := env.configMap(t, spec.ConfigMap)
+	certs, err := certlifecycle.ParseChain([]byte(cm.Data[certlifecycle.BundleDataKey]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !certlifecycle.InBundle(s2.Config.Certs[0], certs) {
+		t.Errorf("bundle does not hold the rotated source s2")
+	}
+	if !reflect.DeepEqual(cm.Labels, existing.Labels) || !reflect.DeepEqual(cm.Annotations, existing.Annotations) {
+		t.Errorf("metadata = %v %v, want it untouched as %v %v", cm.Labels, cm.Annotations, existing.Labels, existing.Annotations)
 	}
 }
 

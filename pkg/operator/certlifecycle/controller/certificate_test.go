@@ -958,29 +958,114 @@ func TestCertificateControllerWarnsWhenCrossSigningIsSkipped(t *testing.T) {
 	}
 }
 
-func TestCertificateControllerPreserveLabelsCreatedSecret(t *testing.T) {
-	spec := testSignerSpec()
-	spec.Policy = certlifecycle.Recovery()
-	env := newTestEnv(t, spec, epoch)
+func TestRecoveryControllerMetadata(t *testing.T) {
+	spec := testServingSpec(certlifecycle.Recovery())
+	spec.Name = "TestServingRecovery"
+	spec.Ownership = certlifecycle.Ownership{
+		Component:                        "test",
+		Description:                      "test serving certificate",
+		TestName:                         "[sig-test] serving",
+		AutoRegenerateAfterOfflineExpiry: "https://example.test/pr, [sig-test] serving",
+	}
+	issuerRefs, _ := spec.IssuerRefs()
+	s1 := testpki.NewRoot(t, "s1", epoch, 100*time.Hour)
+	expiredLeaf := testpki.NewLeaf(t, s1, pki.CertificateTypeServing, epoch, time.Hour)
+	// staleMetadata differs from the spec in every ownership annotation and
+	// in every annotation that describes the certificate.
+	staleMetadata := map[string]string{
+		"openshift.io/owning-component":                          "other",
+		"openshift.io/description":                               "old description",
+		certlifecycle.AnnotationTestName:                         "old test",
+		certlifecycle.AnnotationAutoRegenerateAfterOfflineExpiry: "old",
+		certlifecycle.AnnotationRefreshPeriod:                    "stale",
+		certlifecycle.AnnotationNotBefore:                        "stale",
+		certlifecycle.AnnotationNotAfter:                         "stale",
+		certlifecycle.AnnotationIssuer:                           "stale",
+		certlifecycle.AnnotationHostnames:                        "stale",
+		"unrelated":                                              "annotation",
+	}
 
-	if err := env.sync(t); err != nil {
-		t.Fatal(err)
+	testCases := []struct {
+		name          string
+		existing      *corev1.Secret
+		wantVerb      string
+		wantOwnership bool
+	}{
+		{
+			name:          "creating a missing Secret writes the full metadata",
+			existing:      nil,
+			wantVerb:      "create",
+			wantOwnership: true,
+		},
+		{
+			name: "regenerating an existing Secret leaves its ownership metadata alone",
+			existing: func() *corev1.Secret {
+				s := placed(testpki.SecretFor(t, expiredLeaf), spec.Secret)
+				s.Labels = map[string]string{"unrelated": "label"}
+				s.Annotations = map[string]string{}
+				for k, v := range staleMetadata {
+					s.Annotations[k] = v
+				}
+				return s
+			}(),
+			wantVerb:      "update",
+			wantOwnership: false,
+		},
 	}
-	if got := verbs(env.writes()); len(got) != 1 || got[0] != "create" {
-		t.Fatalf("writes = %v, want [create]", got)
-	}
-	s := env.secret(t, spec.Secret)
-	if got := s.Labels[certlifecycle.LabelManagedCertificateType]; got != "signer" {
-		t.Errorf("label %s = %q, want signer", certlifecycle.LabelManagedCertificateType, got)
-	}
-	if got, want := s.Annotations[certlifecycle.AnnotationNotAfter], leafOf(t, s).NotAfter.Format(time.RFC3339); got != want {
-		t.Errorf("not-after = %q, want %q", got, want)
-	}
-	if _, ok := s.Annotations["openshift.io/owning-component"]; ok {
-		t.Errorf("Preserve wrote ownership annotations: %v", s.Annotations)
-	}
-	if _, ok := s.Annotations[certlifecycle.AnnotationRefreshPeriod]; ok {
-		t.Errorf("Preserve wrote %s", certlifecycle.AnnotationRefreshPeriod)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []runtime.Object{
+				placed(testpki.SecretFor(t, s1.Config), issuerRefs.Secret),
+				placedBundle(testpki.BundleFor(t, s1.Config.Certs[0]), issuerRefs.TrustedVia),
+			}
+			if tc.existing != nil {
+				objs = append(objs, tc.existing)
+			}
+			env := newTestEnv(t, spec, epoch.Add(2*time.Hour), objs...)
+			if err := env.sync(t); err != nil {
+				t.Fatal(err)
+			}
+			if got := verbs(env.writes()); len(got) != 1 || got[0] != tc.wantVerb {
+				t.Fatalf("writes = %v, want [%s]", got, tc.wantVerb)
+			}
+
+			s := env.secret(t, spec.Secret)
+			leaf := leafOf(t, s)
+			wantLabels, wantAnnos := certlifecycle.CertificateMetadata(spec, leaf)
+			timing := timingAnnotations(wantAnnos)
+			for k, v := range timing {
+				if s.Annotations[k] != v {
+					t.Errorf("annotation %s = %q, want %q", k, s.Annotations[k], v)
+				}
+			}
+			if tc.wantOwnership {
+				for k, v := range wantLabels {
+					if s.Labels[k] != v {
+						t.Errorf("label %s = %q, want %q", k, s.Labels[k], v)
+					}
+				}
+				for k, v := range wantAnnos {
+					if s.Annotations[k] != v {
+						t.Errorf("annotation %s = %q, want %q", k, s.Annotations[k], v)
+					}
+				}
+				return
+			}
+			if _, ok := s.Labels[certlifecycle.LabelManagedCertificateType]; ok {
+				t.Errorf("Preserve added label %s to an existing Secret", certlifecycle.LabelManagedCertificateType)
+			}
+			if s.Labels["unrelated"] != "label" {
+				t.Errorf("unrelated label dropped: %v", s.Labels)
+			}
+			for k, v := range staleMetadata {
+				if _, isTiming := timing[k]; isTiming {
+					continue
+				}
+				if s.Annotations[k] != v {
+					t.Errorf("annotation %s = %q, want it preserved as %q", k, s.Annotations[k], v)
+				}
+			}
+		})
 	}
 }
 

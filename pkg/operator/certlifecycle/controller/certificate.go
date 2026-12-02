@@ -242,16 +242,13 @@ func (c *certificateController) issue(ctx context.Context, recorder events.Recor
 	desired.Data[corev1.TLSCertKey] = issued.CertPEM
 	desired.Data[corev1.TLSPrivateKeyKey] = issued.KeyPEM
 	labels, annos := certlifecycle.CertificateMetadata(c.spec, issued.Certs[0])
-	if c.spec.Policy.Metadata == certlifecycle.Reconcile {
+	if c.spec.Policy.Metadata == certlifecycle.Reconcile || creates(obs.Secret) {
+		// A Secret this write creates carries the full metadata in every
+		// mode: Preserve protects only the metadata of an existing object.
 		merge(&desired.Labels, labels)
 		merge(&desired.Annotations, annos)
 	} else {
 		merge(&desired.Annotations, timingAnnotations(annos))
-		if creates(obs.Secret) {
-			// Preserve leaves existing metadata alone, but a Secret it
-			// creates still carries the contract label.
-			merge(&desired.Labels, contractLabel(labels))
-		}
 	}
 
 	if outcome, err := c.write(ctx, obs.Secret, desired); err != nil {
