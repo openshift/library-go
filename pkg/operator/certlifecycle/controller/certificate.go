@@ -180,7 +180,7 @@ func (c *certificateController) reconcile(ctx context.Context, syncCtx factory.S
 				c.secretName(), strings.Join(plan.Reasons, "; "), waiting)
 		}
 		if !plan.RecheckAt.IsZero() {
-			syncCtx.Queue().AddAfter(syncCtx.QueueKey(), plan.RecheckAt.Sub(c.deps.Clock.Now()))
+			syncCtx.Queue().AddAfter(syncCtx.QueueKey(), plan.RecheckAt.Sub(now))
 		}
 		if outcome, err := c.reconcileMetadata(ctx, obs.Secret); err != nil {
 			return outcome, err
