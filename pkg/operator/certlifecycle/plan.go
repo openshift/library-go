@@ -81,8 +81,11 @@ type CertificatePlan struct {
 	Reasons []string
 	// Waiting holds the closed gates when Action is ActionWait.
 	Waiting []GateResult
-	// RecheckAt is the earliest time a closed gate asked to be evaluated
-	// again. Zero means wait for the next input change.
+	// RecheckAt is when to plan again although no input changed. For
+	// ActionWait it is the earliest time a closed gate asked to be evaluated
+	// again. For ActionKeep it is the earliest time a timed trigger of the
+	// policy (Due, NearExpiry) fires, or the certificate expires. Zero means
+	// wait for the next input change.
 	RecheckAt time.Time
 	// Problem is set when Action is ActionBlocked.
 	Problem error
@@ -187,7 +190,7 @@ func PlanCertificate(spec Certificate, obs ObservedCertificate, now time.Time) C
 		}
 	}
 	if len(reasons) == 0 {
-		return CertificatePlan{Action: ActionKeep}
+		return CertificatePlan{Action: ActionKeep, RecheckAt: nextTransition(spec.Policy.Triggers, in)}
 	}
 	if !issued {
 		// A self-signed certificate is its own anchor: there is no issuer

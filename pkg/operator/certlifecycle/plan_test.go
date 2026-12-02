@@ -139,11 +139,12 @@ func TestPlanCertificate(t *testing.T) {
 		wantKeys            crypto.KeyPairGenerator
 	}{
 		{
-			name:       "adopted today's Secret",
-			spec:       routineLeaf,
-			obs:        observe(routineLeaf, todaysLeafSecret, s1Secret, s1Bundle, resolved),
-			now:        at(time.Hour),
-			wantAction: ActionKeep,
+			name:          "adopted today's Secret",
+			spec:          routineLeaf,
+			obs:           observe(routineLeaf, todaysLeafSecret, s1Secret, s1Bundle, resolved),
+			now:           at(time.Hour),
+			wantAction:    ActionKeep,
+			wantRecheckAt: at(routineLeaf.Lifetime.RenewAfter),
 		},
 		{
 			name:               "missing Secret",
@@ -243,11 +244,12 @@ func TestPlanCertificate(t *testing.T) {
 			wantProblemContains: "trust bundle ns/root-bundle is not available",
 		},
 		{
-			name:       "trust bundle with a corrupt block keeps a usable leaf",
-			spec:       routineLeaf,
-			obs:        observe(routineLeaf, todaysLeafSecret, s1Secret, s1CorruptBundle, resolved),
-			now:        at(time.Hour),
-			wantAction: ActionKeep,
+			name:          "trust bundle with a corrupt block keeps a usable leaf",
+			spec:          routineLeaf,
+			obs:           observe(routineLeaf, todaysLeafSecret, s1Secret, s1CorruptBundle, resolved),
+			now:           at(time.Hour),
+			wantAction:    ActionKeep,
+			wantRecheckAt: at(routineLeaf.Lifetime.RenewAfter),
 		},
 		{
 			name:               "trust bundle with a corrupt block still lets a trigger issue",
@@ -292,11 +294,12 @@ func TestPlanCertificate(t *testing.T) {
 			wantProblemContains: "PKI config unavailable",
 		},
 		{
-			name:       "recovery policy, usable certificate past RenewAfter",
-			spec:       recoveryLeaf,
-			obs:        observe(recoveryLeaf, testpki.SecretFor(t, leaf), s1Secret, s1Bundle, resolved),
-			now:        at(9 * time.Hour),
-			wantAction: ActionKeep,
+			name:          "recovery policy, usable certificate past RenewAfter",
+			spec:          recoveryLeaf,
+			obs:           observe(recoveryLeaf, testpki.SecretFor(t, leaf), s1Secret, s1Bundle, resolved),
+			now:           at(9 * time.Hour),
+			wantAction:    ActionKeep,
+			wantRecheckAt: leaf.Certs[0].NotAfter,
 		},
 		{
 			name:               "recovery policy, expired certificate",
@@ -324,11 +327,12 @@ func TestPlanCertificate(t *testing.T) {
 			wantProblemContains: "hostnames boom",
 		},
 		{
-			name:       "usable serving leaf and hostnames cannot be read",
-			spec:       badHostsServing,
-			obs:        observe(badHostsServing, testpki.SecretFor(t, leaf), s1Secret, s1Bundle, resolved),
-			now:        at(time.Hour),
-			wantAction: ActionKeep,
+			name:          "usable serving leaf and hostnames cannot be read",
+			spec:          badHostsServing,
+			obs:           observe(badHostsServing, testpki.SecretFor(t, leaf), s1Secret, s1Bundle, resolved),
+			now:           at(time.Hour),
+			wantAction:    ActionKeep,
+			wantRecheckAt: at(routineLeaf.Lifetime.RenewAfter),
 		},
 		{
 			name:                "serving leaf missing and the hostname source is empty",
@@ -339,11 +343,12 @@ func TestPlanCertificate(t *testing.T) {
 			wantProblemContains: "no hostnames",
 		},
 		{
-			name:       "usable serving leaf and the hostname source is empty",
-			spec:       emptyHostsServing,
-			obs:        observe(emptyHostsServing, testpki.SecretFor(t, leaf), s1Secret, s1Bundle, resolved),
-			now:        at(time.Hour),
-			wantAction: ActionKeep,
+			name:          "usable serving leaf and the hostname source is empty",
+			spec:          emptyHostsServing,
+			obs:           observe(emptyHostsServing, testpki.SecretFor(t, leaf), s1Secret, s1Bundle, resolved),
+			now:           at(time.Hour),
+			wantAction:    ActionKeep,
+			wantRecheckAt: at(routineLeaf.Lifetime.RenewAfter),
 		},
 		{
 			name:                "gates apply but were not observed",
@@ -399,6 +404,92 @@ func mustMatchingKeys(t *testing.T, cfg *crypto.TLSCertificateConfig) crypto.Key
 		t.Fatal(err)
 	}
 	return gen
+}
+
+func TestPlanCertificateKeepRecheckAt(t *testing.T) {
+	// The leaf is valid for 10h from planEpoch, and testLifetime renews after
+	// 5h. A Keep plan rechecks at the earliest time one of the policy's timed
+	// triggers fires, or at expiry, which always makes it unusable.
+	root := testpki.NewRoot(t, "root", planEpoch, 100*time.Hour)
+	leaf := testpki.NewLeaf(t, root, pki.CertificateTypeServing, planEpoch, 10*time.Hour)
+	now := planEpoch.Add(time.Hour)
+
+	leafSpec := func(policy Policy) Certificate {
+		c := testLeaf(ServingTemplate{Hostnames: StaticHostnames(testpki.LeafHostname)}, IssuedBy(testRoot(), testRootBundle()))
+		c.Policy = policy
+		return c
+	}
+	rootSpec := testRoot()
+	rootSpec.Policy = Routine()
+
+	testCases := []struct {
+		name          string
+		spec          Certificate
+		secret        *corev1.Secret
+		wantRecheckAt time.Time
+	}{
+		{
+			name:          "routine policy rechecks when due",
+			spec:          leafSpec(Routine()),
+			secret:        testpki.SecretFor(t, leaf),
+			wantRecheckAt: planEpoch.Add(5 * time.Hour),
+		},
+		{
+			name:          "an earlier NearExpiry point wins over Due",
+			spec:          leafSpec(Routine().With(NearExpiry(0.3))),
+			secret:        testpki.SecretFor(t, leaf),
+			wantRecheckAt: planEpoch.Add(3 * time.Hour),
+		},
+		{
+			name:          "NearExpiry alone",
+			spec:          leafSpec(Recovery().With(NearExpiry(0.8))),
+			secret:        testpki.SecretFor(t, leaf),
+			wantRecheckAt: planEpoch.Add(8 * time.Hour),
+		},
+		{
+			name:          "Due alone",
+			spec:          leafSpec(Recovery().With(Due())),
+			secret:        testpki.SecretFor(t, leaf),
+			wantRecheckAt: planEpoch.Add(5 * time.Hour),
+		},
+		{
+			name:          "triggers that do not depend on time recheck at expiry",
+			spec:          leafSpec(Recovery().With(Drift()...)),
+			secret:        testpki.SecretFor(t, leaf),
+			wantRecheckAt: planEpoch.Add(10 * time.Hour),
+		},
+		{
+			name:          "recovery policy rechecks at expiry",
+			spec:          leafSpec(Recovery()),
+			secret:        testpki.SecretFor(t, leaf),
+			wantRecheckAt: planEpoch.Add(10 * time.Hour),
+		},
+		{
+			name:          "self-signed root",
+			spec:          rootSpec,
+			secret:        testpki.SecretFor(t, root.Config),
+			wantRecheckAt: planEpoch.Add(5 * time.Hour),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := ObservedCertificate{
+				Secret:       tc.secret,
+				IssuerSecret: testpki.SecretFor(t, root.Config),
+				TrustedVia:   testpki.BundleFor(t, root.Config.Certs[0]),
+				Keys:         KeyResolution{Generator: crypto.ECDSAKeyPairGenerator{Curve: crypto.P256}},
+				Hostnames:    observeHostnames(tc.spec),
+				Gates:        ObserveGates(context.Background(), tc.spec.Policy.Gates),
+			}
+			got := PlanCertificate(tc.spec, obs, now)
+			if got.Action != ActionKeep {
+				t.Fatalf("Action = %v, want Keep (reasons %q, waiting %+v, problem %v)", got.Action, got.Reasons, got.Waiting, got.Problem)
+			}
+			if !got.RecheckAt.Equal(tc.wantRecheckAt) {
+				t.Errorf("RecheckAt = %v, want %v", got.RecheckAt, tc.wantRecheckAt)
+			}
+		})
+	}
 }
 
 func TestPlanCertificateWaitRecheckAtIsEarliest(t *testing.T) {
@@ -798,10 +889,11 @@ func TestPlanCertificateLeafNotYetValid(t *testing.T) {
 			wantRecheckAt: notBefore,
 		},
 		{
-			name:       "is kept once valid",
-			obs:        observe(testpki.SecretFor(t, leaf)),
-			now:        notBefore,
-			wantAction: ActionKeep,
+			name:          "is kept once valid",
+			obs:           observe(testpki.SecretFor(t, leaf)),
+			now:           notBefore,
+			wantAction:    ActionKeep,
+			wantRecheckAt: notBefore.Add(spec.Lifetime.RenewAfter),
 		},
 		{
 			name:        "a chain that would not verify at its NotBefore is unusable",

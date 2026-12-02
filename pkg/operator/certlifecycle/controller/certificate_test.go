@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -376,6 +377,50 @@ func TestCertificateControllerConflictIsNotDegraded(t *testing.T) {
 	}
 	if c := env.condition(t); c != nil && c.Status == operatorv1.ConditionTrue {
 		t.Errorf("condition = %+v, want not True", c)
+	}
+}
+
+func TestCertificateControllerKeepRequeuesAtNextTransition(t *testing.T) {
+	issuerRefs, _ := testServingSpec(certlifecycle.Routine()).IssuerRefs()
+	s1 := testpki.NewRoot(t, "s1", epoch, 100*time.Hour)
+	leaf := testpki.NewLeaf(t, s1, pki.CertificateTypeServing, epoch, 10*time.Hour)
+	now := epoch.Add(time.Hour)
+
+	testCases := []struct {
+		name      string
+		policy    certlifecycle.Policy
+		wantDelay time.Duration
+	}{
+		{
+			name:      "routine policy requeues when due",
+			policy:    certlifecycle.Routine(),
+			wantDelay: 4 * time.Hour,
+		},
+		{
+			name:      "recovery policy requeues at expiry",
+			policy:    certlifecycle.Recovery(),
+			wantDelay: 9 * time.Hour,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testServingSpec(tc.policy)
+			leafSecret := placed(testpki.SecretFor(t, leaf), spec.Secret)
+			leafSecret.Labels, leafSecret.Annotations = certlifecycle.CertificateMetadata(spec, leaf.Certs[0])
+			issuerSecret := placed(testpki.SecretFor(t, s1.Config), issuerRefs.Secret)
+			bundle := placedBundle(testpki.BundleFor(t, s1.Config.Certs[0]), issuerRefs.TrustedVia)
+
+			env := newTestEnv(t, spec, now, leafSecret, issuerSecret, bundle)
+			if err := env.sync(t); err != nil {
+				t.Fatal(err)
+			}
+			if got := verbs(env.writes()); len(got) != 0 {
+				t.Errorf("writes = %v, want none", got)
+			}
+			if want := []time.Duration{tc.wantDelay}; !reflect.DeepEqual(env.syncCtx.addAfter, want) {
+				t.Errorf("AddAfter = %v, want %v", env.syncCtx.addAfter, want)
+			}
+		})
 	}
 }
 

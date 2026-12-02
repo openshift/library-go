@@ -181,16 +181,24 @@ func (c *certificateController) reconcile(ctx context.Context, syncCtx factory.S
 			recorder.Eventf("CertificateWaiting", "Certificate %s should be reissued (%s) but is waiting: %s",
 				c.secretName(), strings.Join(plan.Reasons, "; "), waiting)
 		}
-		if !plan.RecheckAt.IsZero() {
-			syncCtx.Queue().AddAfter(syncCtx.QueueKey(), plan.RecheckAt.Sub(now))
-		}
+		requeueAt(syncCtx, plan.RecheckAt, now)
 		if outcome, err := c.reconcileMetadata(ctx, obs.Secret); err != nil {
 			return outcome, err
 		}
 		return Outcome{Waiting: plan.Waiting}, nil
 
 	default: // ActionKeep
+		// Renew when a timed trigger fires rather than on the next resync.
+		requeueAt(syncCtx, plan.RecheckAt, now)
 		return c.reconcileMetadata(ctx, obs.Secret)
+	}
+}
+
+// requeueAt syncs again at, measured from the sync's now. A zero at means
+// wait for the next input change.
+func requeueAt(syncCtx factory.SyncContext, at, now time.Time) {
+	if !at.IsZero() {
+		syncCtx.Queue().AddAfter(syncCtx.QueueKey(), at.Sub(now))
 	}
 }
 
