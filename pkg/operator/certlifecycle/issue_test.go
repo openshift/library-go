@@ -776,3 +776,60 @@ func TestIssueInputFor(t *testing.T) {
 		})
 	}
 }
+
+// TestIssueCANameIsMonotonic checks that a reissued CA never reuses the name
+// of a previous generation: a CA named after the same second as the CA it
+// replaces would share its subject, and its bridge would not be recognized.
+func TestIssueCANameIsMonotonic(t *testing.T) {
+	p256 := crypto.ECDSAKeyPairGenerator{Curve: crypto.P256}
+	spec := modified(testRoot(), func(c *Certificate) {
+		c.Lifetime = Lifetime{Validity: 100 * time.Hour, RenewAfter: 50 * time.Hour}
+	})
+	prefix := spec.Secret.Namespace + "_" + spec.Secret.Name + "@"
+	first, err := Issue(spec, IssueInput{Keys: p256}, issueEpoch)
+	if err != nil {
+		t.Fatalf("issuing first generation: %v", err)
+	}
+	firstSuffix := issueEpoch.Unix()
+
+	testCases := []struct {
+		name       string
+		reissueAt  time.Time
+		wantSuffix int64
+	}{
+		{
+			name:       "later second uses the clock",
+			reissueAt:  issueEpoch.Add(time.Hour),
+			wantSuffix: issueEpoch.Add(time.Hour).Unix(),
+		},
+		{
+			name:       "same second moves past the previous generation",
+			reissueAt:  issueEpoch.Add(300 * time.Millisecond),
+			wantSuffix: firstSuffix + 1,
+		},
+		{
+			name:       "clock behind the previous generation moves past it",
+			reissueAt:  issueEpoch.Add(-10 * time.Minute),
+			wantSuffix: firstSuffix + 1,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			next, err := Issue(spec, IssueInput{Previous: caFrom(t, first), PreviousChain: first.Certs, Keys: p256}, tc.reissueAt)
+			if err != nil {
+				t.Fatalf("reissuing: %v", err)
+			}
+			want := fmt.Sprintf("%s%d", prefix, tc.wantSuffix)
+			if got := next.Certs[0].Subject.CommonName; got != want {
+				t.Errorf("new CA name = %q, want %q", got, want)
+			}
+			if len(next.Certs) != 2 {
+				t.Fatalf("new CA chain has %d certificates, want 2 (CA and bridge)", len(next.Certs))
+			}
+			if bridges := bridgesFor(next.Certs[0], next.Certs); len(bridges) != 1 {
+				t.Errorf("bridgesFor found %d bridges, want 1", len(bridges))
+			}
+			checkBridge(t, next.Certs[1], next.Certs[0], first.Certs[0])
+		})
+	}
+}
