@@ -42,7 +42,7 @@ func TestTrustSettled(t *testing.T) {
 				Now:        gateEpoch.Add(10 * time.Minute),
 			},
 			wantRecheckAt: gateEpoch.Add(36 * time.Minute),
-			wantReason: fmt.Sprintf("anchor %q trusted since %s, settles at %s", "root",
+			wantReason: fmt.Sprintf("anchor %q issued at %s, settles at %s", "root",
 				gateEpoch.UTC().Format(time.RFC3339), gateEpoch.Add(36*time.Minute).UTC().Format(time.RFC3339)),
 		},
 		{
