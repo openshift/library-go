@@ -178,3 +178,45 @@ func TestObserveFeatureFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveFeatureFlagsPanicOnUnknownBlacklist(t *testing.T) {
+	configPath := []string{"foo", "bar"}
+	accessor := NewHardcodedFeatureGateAccess(
+		[]configv1.FeatureGateName{"FeatureA"},
+		[]configv1.FeatureGateName{"FeatureB"},
+	)
+
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected panic for unknown blacklisted feature gate, but did not panic")
+		}
+	}()
+
+	eventRecorder := events.NewInMemoryRecorder("", clocktesting.NewFakePassiveClock(time.Now()))
+	initialExistingConfig := map[string]interface{}{}
+	blacklist := sets.New[configv1.FeatureGateName]("UnknownBlacklistedFeature")
+	observeFn := NewObserveFeatureFlagsFunc(nil, blacklist, configPath, accessor)
+	observeFn(nil, eventRecorder, initialExistingConfig)
+}
+
+func TestObserveFeatureFlagsPanicOnUnknownWhitelist(t *testing.T) {
+	configPath := []string{"foo", "bar"}
+	accessor := NewHardcodedFeatureGateAccess(
+		[]configv1.FeatureGateName{"FeatureA"},
+		[]configv1.FeatureGateName{"FeatureB"},
+	)
+
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected panic for unknown whitelisted feature gate, but did not panic")
+		}
+	}()
+
+	eventRecorder := events.NewInMemoryRecorder("", clocktesting.NewFakePassiveClock(time.Now()))
+	initialExistingConfig := map[string]interface{}{}
+	whitelist := sets.New[configv1.FeatureGateName]("UnknownWhitelistedFeature")
+	observeFn := NewObserveFeatureFlagsFunc(whitelist, nil, configPath, accessor)
+	observeFn(nil, eventRecorder, initialExistingConfig)
+}
