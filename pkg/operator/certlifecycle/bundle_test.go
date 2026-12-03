@@ -67,6 +67,15 @@ func TestPlanTrustBundle(t *testing.T) {
 	aAndKey := testpki.BundleFor(t, A)
 	aAndKey.Data[BundleDataKey] = sortedPEM(t, A) + keyBlock
 
+	// fresh was issued two minutes ago; freshBridge cross-signs it with old,
+	// staleBridge with short, which has expired (so the bridge has too).
+	refF := ref("fresh")
+	fresh := testpki.NewRoot(t, "fresh", now.Add(-2*time.Minute), 10*time.Hour)
+	FRESH := fresh.Config.Certs[0]
+	freshBridge := testpki.Bridge(t, fresh, old, now.Add(-2*time.Minute))
+	staleBridge := testpki.Bridge(t, fresh, short, bundleEpoch)
+	freshDue := FRESH.NotBefore.Add(RecoveryBundleDelay)
+
 	testCases := []struct {
 		name        string
 		spec        TrustBundle
@@ -78,7 +87,89 @@ func TestPlanTrustBundle(t *testing.T) {
 		// wantDiscarded is the number of stored blocks that were dropped.
 		wantDiscarded int
 		wantProblem   string
+		wantDeferred  []*x509.Certificate
+		wantRecheckAt time.Time
 	}{
+		{
+			name: "bridged fresh source deferred in recovery mode",
+			spec: bundleSpec(RecoveryBundle, refF),
+			obs: ObservedTrustBundle{
+				ConfigMap: testpki.BundleFor(t, OLD),
+				Sources:   map[ObjectRef]*corev1.Secret{refF: srcSecret(t, refF, fresh, freshBridge)},
+			},
+			action:        BundleKeep,
+			wantData:      sortedPEM(t, OLD),
+			wantDeferred:  []*x509.Certificate{FRESH},
+			wantRecheckAt: freshDue,
+		},
+		{
+			name: "bridged source added in recovery mode once overdue",
+			spec: bundleSpec(RecoveryBundle, refB),
+			obs: ObservedTrustBundle{
+				ConfigMap: testpki.BundleFor(t, OLD),
+				Sources:   map[ObjectRef]*corev1.Secret{refB: srcSecret(t, refB, b, bridge)},
+			},
+			action:    BundleWrite,
+			wantData:  sortedPEM(t, OLD, B),
+			wantAdded: []*x509.Certificate{B},
+		},
+		{
+			name: "unbridged fresh source added at once in recovery mode",
+			spec: bundleSpec(RecoveryBundle, refF),
+			obs: ObservedTrustBundle{
+				ConfigMap: testpki.BundleFor(t, OLD),
+				Sources:   map[ObjectRef]*corev1.Secret{refF: srcSecret(t, refF, fresh)},
+			},
+			action:    BundleWrite,
+			wantData:  sortedPEM(t, OLD, FRESH),
+			wantAdded: []*x509.Certificate{FRESH},
+		},
+		{
+			name: "bridge from a certificate outside the bundle does not defer",
+			spec: bundleSpec(RecoveryBundle, refF),
+			obs: ObservedTrustBundle{
+				ConfigMap: testpki.BundleFor(t, A),
+				Sources:   map[ObjectRef]*corev1.Secret{refF: srcSecret(t, refF, fresh, freshBridge)},
+			},
+			action:    BundleWrite,
+			wantData:  sortedPEM(t, A, FRESH),
+			wantAdded: []*x509.Certificate{FRESH},
+		},
+		{
+			name: "expired bridge does not defer",
+			spec: bundleSpec(RecoveryBundle, refF),
+			obs: ObservedTrustBundle{
+				ConfigMap: testpki.BundleFor(t, SHORT),
+				Sources:   map[ObjectRef]*corev1.Secret{refF: srcSecret(t, refF, fresh, staleBridge)},
+			},
+			action:    BundleWrite,
+			wantData:  sortedPEM(t, SHORT, FRESH),
+			wantAdded: []*x509.Certificate{FRESH},
+		},
+		{
+			name: "routine mode never defers",
+			spec: bundleSpec(RoutineBundle, refF),
+			obs: ObservedTrustBundle{
+				ConfigMap: testpki.BundleFor(t, OLD),
+				Sources:   map[ObjectRef]*corev1.Secret{refF: srcSecret(t, refF, fresh, freshBridge)},
+			},
+			action:    BundleWrite,
+			wantData:  sortedPEM(t, OLD, FRESH),
+			wantAdded: []*x509.Certificate{FRESH},
+		},
+		{
+			name: "deferral does not hold back other sources",
+			spec: bundleSpec(RecoveryBundle, refA, refF),
+			obs: ObservedTrustBundle{
+				ConfigMap: testpki.BundleFor(t, OLD),
+				Sources:   map[ObjectRef]*corev1.Secret{refA: srcSecret(t, refA, a), refF: srcSecret(t, refF, fresh, freshBridge)},
+			},
+			action:        BundleWrite,
+			wantData:      sortedPEM(t, OLD, A),
+			wantAdded:     []*x509.Certificate{A},
+			wantDeferred:  []*x509.Certificate{FRESH},
+			wantRecheckAt: freshDue,
+		},
 		{
 			name: "new source is added",
 			spec: bundleSpec(RoutineBundle, refA, refB),
@@ -268,6 +359,12 @@ func TestPlanTrustBundle(t *testing.T) {
 			}
 			if got.Discarded != tc.wantDiscarded {
 				t.Errorf("discarded = %d, want %d", got.Discarded, tc.wantDiscarded)
+			}
+			if !sameSet(got.Deferred, tc.wantDeferred) {
+				t.Errorf("deferred = %d certs, want %d", len(got.Deferred), len(tc.wantDeferred))
+			}
+			if !got.RecheckAt.Equal(tc.wantRecheckAt) {
+				t.Errorf("recheckAt = %v, want %v", got.RecheckAt, tc.wantRecheckAt)
 			}
 		})
 	}

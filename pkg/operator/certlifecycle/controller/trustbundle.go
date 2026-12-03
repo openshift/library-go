@@ -14,7 +14,6 @@ import (
 
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/certlifecycle"
-	"github.com/openshift/library-go/pkg/operator/events"
 )
 
 // trustBundleController owns exactly one CA bundle ConfigMap.
@@ -95,19 +94,24 @@ func bundleEventFilter(spec certlifecycle.TrustBundle) factory.EventFilterFunc {
 }
 
 func (c *trustBundleController) sync(ctx context.Context, syncCtx factory.SyncContext) error {
-	outcome, err := c.reconcile(ctx, syncCtx.Recorder())
+	outcome, err := c.reconcile(ctx, syncCtx)
 	return report(ctx, c.deps.Reporter, trustBundleControllerName(c.spec), outcome, err)
 }
 
 // reconcile observes, plans and applies once. A non-nil error requeues the
 // sync; the Outcome is what to report.
-func (c *trustBundleController) reconcile(ctx context.Context, recorder events.Recorder) (Outcome, error) {
+func (c *trustBundleController) reconcile(ctx context.Context, syncCtx factory.SyncContext) (Outcome, error) {
+	recorder := syncCtx.Recorder()
 	obs, err := c.observe()
 	if err != nil {
 		err = fmt.Errorf("observing trust bundle %s: %w", c.configMapName(), err)
 		return Outcome{Degraded: err}, err
 	}
-	plan := certlifecycle.PlanTrustBundle(c.spec, obs, c.deps.Clock.Now())
+	now := c.deps.Clock.Now()
+	plan := certlifecycle.PlanTrustBundle(c.spec, obs, now)
+	// A recovery bundle that deferred a certificate to the routine
+	// controller looks again when the deferral is due.
+	requeueAt(syncCtx, plan.RecheckAt, now)
 
 	problem := ""
 	if plan.Action == certlifecycle.BundleBlocked {

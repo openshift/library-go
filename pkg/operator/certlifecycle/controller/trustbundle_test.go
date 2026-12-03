@@ -277,6 +277,57 @@ func TestTrustBundleControllerRecoveryWritePreservesMetadata(t *testing.T) {
 	}
 }
 
+func TestTrustBundleControllerRecoveryDefersBridgedRotation(t *testing.T) {
+	spec := testBundleSpec()
+	spec.Mode = certlifecycle.RecoveryBundle
+	issued := epoch.Add(time.Hour)
+	s1 := testpki.NewRoot(t, "s1", epoch, 100*time.Hour)
+	s2 := testpki.NewRoot(t, "s2", issued, 100*time.Hour)
+	bridge := testpki.Bridge(t, s2, s1, issued)
+	due := s2.Config.Certs[0].NotBefore.Add(certlifecycle.RecoveryBundleDelay)
+
+	testCases := []struct {
+		name         string
+		now          time.Time
+		wantWrites   []string
+		wantAddAfter []time.Duration
+	}{
+		{
+			name:         "within the delay the routine controller is left to write",
+			now:          issued.Add(2 * time.Minute),
+			wantWrites:   []string{},
+			wantAddAfter: []time.Duration{due.Sub(issued.Add(2 * time.Minute))},
+		},
+		{
+			name:         "after the delay recovery adds the source",
+			now:          due,
+			wantWrites:   []string{"update"},
+			wantAddAfter: nil,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			source := placed(testpki.SecretFor(t, s2.Config, bridge), testSignerSpec().Secret)
+			existing := placedBundle(testpki.BundleFor(t, s1.Config.Certs[0]), spec.ConfigMap)
+			env := newBundleTestEnv(t, spec, tc.now, source, existing)
+
+			if err := env.sync(t); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := verbs(env.writes()); !reflect.DeepEqual(got, tc.wantWrites) {
+				t.Errorf("writes = %v, want %v", got, tc.wantWrites)
+			}
+			if !reflect.DeepEqual(env.syncCtx.addAfter, tc.wantAddAfter) {
+				t.Errorf("requeues = %v, want %v", env.syncCtx.addAfter, tc.wantAddAfter)
+			}
+			if c := env.condition(t); c == nil || c.Status != operatorv1.ConditionFalse {
+				t.Errorf("condition = %v, want False", c)
+			}
+		})
+	}
+}
+
 func TestTrustBundleControllerReconcilesMetadata(t *testing.T) {
 	s1 := testpki.NewRoot(t, "s1", epoch, 100*time.Hour)
 	source := placed(testpki.SecretFor(t, s1.Config), testSignerSpec().Secret)
