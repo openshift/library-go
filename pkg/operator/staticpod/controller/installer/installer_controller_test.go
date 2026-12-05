@@ -39,8 +39,9 @@ func TestNewNodeStateForInstallInProgress(t *testing.T) {
 	installer := func(name string, phase corev1.PodPhase) *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: "test",
+				Name:              name,
+				Namespace:         "test",
+				CreationTimestamp: before,
 			},
 			Spec: corev1.PodSpec{},
 			Status: corev1.PodStatus{
@@ -567,7 +568,7 @@ func TestNewNodeStateForInstallInProgress(t *testing.T) {
 				return test.startupMonitorEnabled, nil
 			}
 
-			nodeStatus, installerPodFailed, reason, err := c.newNodeStateForInstallInProgress(context.TODO(), &test.current, test.latestAvailableRevision)
+			nodeStatus, installerPodFailed, reason, _, err := c.newNodeStateForInstallInProgress(context.TODO(), &test.current, test.latestAvailableRevision)
 			if err == nil && test.expected.err {
 				t.Fatal("expected error, but didn't get any")
 			} else if err != nil && !test.expected.err {
@@ -642,6 +643,7 @@ func testSync(t *testing.T, firstInstallerBehaviour testSyncInstallerBehaviour, 
 
 	kubeClient.PrependReactor("create", "pods", func(action ktesting.Action) (handled bool, ret runtime.Object, err error) {
 		pod := action.(ktesting.CreateAction).GetObject().(*corev1.Pod)
+		pod.CreationTimestamp = metav1.Now()
 		for _, p := range installerPods {
 			if p.Namespace == action.GetNamespace() && p.Name == pod.Name {
 				return true, nil, errors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, pod.Name)
@@ -1055,6 +1057,1154 @@ func getPodsReactor(pods ...*corev1.Pod) ktesting.ReactionFunc {
 		}
 		return false, nil, nil
 	}
+}
+
+// TestSyncReassertWhenOperandMissing covers OCPBUGS-59837: a node recorded as stable at the latest
+// revision whose operand pod has disappeared must fall back into the installer retry machinery for
+// the current revision instead of being skipped forever.
+func TestSyncReassertWhenOperandMissing(t *testing.T) {
+	readyNode := func() *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{
+					{
+						Type:   corev1.NodeReady,
+						Status: corev1.ConditionTrue,
+					},
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		node      *corev1.Node
+		staticPod *corev1.Pod
+	}{
+		{
+			name: "operand missing on ready node triggers re-assert",
+			node: readyNode(),
+		},
+		{
+			name: "operand at older revision than recorded triggers re-assert",
+			node: readyNode(),
+			staticPod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod-test-node-1",
+					Namespace: "test",
+					Labels:    map[string]string{"revision": "1"},
+				},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset(
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "test-config"}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "test-secret"}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: fmt.Sprintf("%s-%d", "test-secret", 3)}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: fmt.Sprintf("%s-%d", "test-config", 3)}},
+				tc.node,
+			)
+
+			var installerPods []*corev1.Pod
+			kubeClient.PrependReactor("create", "pods", func(action ktesting.Action) (handled bool, ret runtime.Object, err error) {
+				pod := action.(ktesting.CreateAction).GetObject().(*corev1.Pod)
+				for _, p := range installerPods {
+					if p.Namespace == action.GetNamespace() && p.Name == pod.Name {
+						return true, nil, errors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, pod.Name)
+					}
+				}
+				installerPods = append(installerPods, pod)
+				return true, pod, nil
+			})
+			kubeClient.PrependReactor("get", "pods", func(action ktesting.Action) (handled bool, ret runtime.Object, err error) {
+				podName := action.(ktesting.GetAction).GetName()
+				for _, p := range installerPods {
+					if p.Namespace == action.GetNamespace() && p.Name == podName {
+						return true, p, nil
+					}
+				}
+				if tc.staticPod != nil && tc.staticPod.Name == podName {
+					return true, tc.staticPod, nil
+				}
+				return false, nil, nil
+			})
+
+			kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, 1*time.Minute, informers.WithNamespace("test"))
+			fakeStaticPodOperatorClient := v1helpers.NewFakeStaticPodOperatorClient(
+				&operatorv1.StaticPodOperatorSpec{
+					OperatorSpec: operatorv1.OperatorSpec{
+						ManagementState: operatorv1.Managed,
+					},
+				},
+				&operatorv1.StaticPodOperatorStatus{
+					OperatorStatus: operatorv1.OperatorStatus{
+						LatestAvailableRevision: 3,
+					},
+					NodeStatuses: []operatorv1.NodeStatus{
+						{
+							NodeName:        "test-node-1",
+							CurrentRevision: 3,
+							TargetRevision:  0,
+						},
+					},
+				},
+				nil,
+				nil,
+			)
+
+			eventRecorder := events.NewRecorder(kubeClient.CoreV1().Events("test"), "test-operator", &corev1.ObjectReference{}, clocktesting.NewFakePassiveClock(time.Now()))
+			c := NewInstallerController(
+				"unit-test", "test", "test-pod",
+				[]revision.RevisionResource{{Name: "test-config"}},
+				[]revision.RevisionResource{{Name: "test-secret"}},
+				[]string{"/bin/true", "--foo=test", "--bar"},
+				kubeInformers,
+				kubeInformers,
+				fakeStaticPodOperatorClient,
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				eventRecorder,
+			)
+			c.ownerRefsFn = func(ctx context.Context, revision int32) ([]metav1.OwnerReference, error) {
+				return []metav1.OwnerReference{}, nil
+			}
+			c.installerPodImageFn = func() string { return "docker.io/foo/bar" }
+			c.installerBackOff = func(count int) time.Duration { return 0 }
+			c.fallbackBackOff = func(count int) time.Duration { return 0 }
+
+			// the controller resolves nodes through the node lister, so the informers must run
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			kubeInformers.Start(stopCh)
+			kubeInformers.WaitForCacheSync(stopCh)
+
+			t.Log("sync detects the missing operand and re-enters the transition state")
+			if err := c.Sync(context.TODO(), factory.NewSyncContext("InstallerController", eventRecorder)); err != nil {
+				t.Fatal(err)
+			}
+			_, currStatus, _, _ := fakeStaticPodOperatorClient.GetStaticPodOperatorState()
+			if currStatus.NodeStatuses[0].CurrentRevision != 0 {
+				t.Fatalf("expected current revision 0 after re-assert, got %d", currStatus.NodeStatuses[0].CurrentRevision)
+			}
+			if currStatus.NodeStatuses[0].TargetRevision != 3 {
+				t.Fatalf("expected target revision 3 after re-assert, got %d", currStatus.NodeStatuses[0].TargetRevision)
+			}
+			if currStatus.NodeStatuses[0].LastFailedRevision != 3 {
+				t.Fatalf("expected last failed revision 3, got %d", currStatus.NodeStatuses[0].LastFailedRevision)
+			}
+			if currStatus.NodeStatuses[0].LastFailedCount != 1 {
+				t.Fatalf("expected last failed count 1, got %d", currStatus.NodeStatuses[0].LastFailedCount)
+			}
+			if currStatus.NodeStatuses[0].LastFailedReason != nodeStatusOperandMissingReason {
+				t.Fatalf("expected last failed reason %q, got %q", nodeStatusOperandMissingReason, currStatus.NodeStatuses[0].LastFailedReason)
+			}
+
+			t.Log("second sync respects the installer backoff before creating the retry pod")
+			c.installerBackOff = func(count int) time.Duration { return time.Hour }
+			if err := c.Sync(context.TODO(), factory.NewSyncContext("InstallerController", eventRecorder)); err != nil {
+				t.Fatal(err)
+			}
+			if len(installerPods) != 0 {
+				t.Fatalf("expected no installer pod while backing off, got %d", len(installerPods))
+			}
+
+			t.Log("after the backoff passes, the retry installer is created")
+			c.installerBackOff = func(count int) time.Duration { return 0 }
+			if err := c.Sync(context.TODO(), factory.NewSyncContext("InstallerController", eventRecorder)); err != nil {
+				t.Fatal(err)
+			}
+			if len(installerPods) != 1 {
+				t.Fatalf("expected one retry installer pod, got %d", len(installerPods))
+			}
+			if expected := "installer-3-retry-1-test-node-1"; installerPods[0].Name != expected {
+				t.Fatalf("expected retry installer pod named %q, got %q", expected, installerPods[0].Name)
+			}
+
+			t.Log("once the retry installer succeeds and the operand returns, the node is stable again")
+			installerPods[0].Status.Phase = corev1.PodSucceeded
+			staticPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-pod-test-node-1",
+					Namespace:         "test",
+					Labels:            map[string]string{"revision": "3"},
+					CreationTimestamp: metav1.NewTime(time.Now()),
+				},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			}
+			kubeClient.PrependReactor("get", "pods", getPodsReactor(staticPod))
+
+			if err := c.Sync(context.TODO(), factory.NewSyncContext("InstallerController", eventRecorder)); err != nil {
+				t.Fatal(err)
+			}
+			_, currStatus, _, _ = fakeStaticPodOperatorClient.GetStaticPodOperatorState()
+			if currStatus.NodeStatuses[0].CurrentRevision != 3 {
+				t.Fatalf("expected current revision 3 after recovery, got %d", currStatus.NodeStatuses[0].CurrentRevision)
+			}
+			if currStatus.NodeStatuses[0].TargetRevision != 0 {
+				t.Fatalf("expected target revision 0 after recovery, got %d", currStatus.NodeStatuses[0].TargetRevision)
+			}
+		})
+	}
+
+	t.Run("node not ready does not trigger re-assert", func(t *testing.T) {
+		kubeClient := fake.NewSimpleClientset(
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "test-config"}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "test-secret"}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: fmt.Sprintf("%s-%d", "test-secret", 3)}},
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: fmt.Sprintf("%s-%d", "test-config", 3)}},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{
+						{
+							Type:   corev1.NodeReady,
+							Status: corev1.ConditionFalse,
+						},
+					},
+				},
+			},
+		)
+
+		kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, 1*time.Minute, informers.WithNamespace("test"))
+		fakeStaticPodOperatorClient := v1helpers.NewFakeStaticPodOperatorClient(
+			&operatorv1.StaticPodOperatorSpec{
+				OperatorSpec: operatorv1.OperatorSpec{
+					ManagementState: operatorv1.Managed,
+				},
+			},
+			&operatorv1.StaticPodOperatorStatus{
+				OperatorStatus: operatorv1.OperatorStatus{
+					LatestAvailableRevision: 3,
+				},
+				NodeStatuses: []operatorv1.NodeStatus{
+					{
+						NodeName:        "test-node-1",
+						CurrentRevision: 3,
+						TargetRevision:  0,
+					},
+				},
+			},
+			nil,
+			nil,
+		)
+
+		eventRecorder := events.NewRecorder(kubeClient.CoreV1().Events("test"), "test-operator", &corev1.ObjectReference{}, clocktesting.NewFakePassiveClock(time.Now()))
+		c := NewInstallerController(
+			"unit-test", "test", "test-pod",
+			[]revision.RevisionResource{{Name: "test-config"}},
+			[]revision.RevisionResource{{Name: "test-secret"}},
+			[]string{"/bin/true", "--foo=test", "--bar"},
+			kubeInformers,
+			kubeInformers,
+			fakeStaticPodOperatorClient,
+			kubeClient.CoreV1(),
+			kubeClient.CoreV1(),
+			kubeClient.CoreV1(),
+			eventRecorder,
+		)
+		c.ownerRefsFn = func(ctx context.Context, revision int32) ([]metav1.OwnerReference, error) {
+			return []metav1.OwnerReference{}, nil
+		}
+		c.installerPodImageFn = func() string { return "docker.io/foo/bar" }
+		c.installerBackOff = func(count int) time.Duration { return 0 }
+		c.fallbackBackOff = func(count int) time.Duration { return 0 }
+
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		kubeInformers.Start(stopCh)
+		kubeInformers.WaitForCacheSync(stopCh)
+
+		if err := c.Sync(context.TODO(), factory.NewSyncContext("InstallerController", eventRecorder)); err != nil {
+			t.Fatal(err)
+		}
+		_, currStatus, _, _ := fakeStaticPodOperatorClient.GetStaticPodOperatorState()
+		if currStatus.NodeStatuses[0].CurrentRevision != 3 {
+			t.Fatalf("expected current revision to stay 3 for a not-ready node, got %d", currStatus.NodeStatuses[0].CurrentRevision)
+		}
+		if currStatus.NodeStatuses[0].TargetRevision != 0 {
+			t.Fatalf("expected target revision to stay 0 for a not-ready node, got %d", currStatus.NodeStatuses[0].TargetRevision)
+		}
+	})
+
+	t.Run("operand present at current revision does not trigger re-assert", func(t *testing.T) {
+		staticPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-pod-test-node-1",
+				Namespace: "test",
+				Labels:    map[string]string{"revision": "3"},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		kubeClient := fake.NewSimpleClientset(
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "test-config"}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "test-secret"}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: fmt.Sprintf("%s-%d", "test-secret", 3)}},
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: fmt.Sprintf("%s-%d", "test-config", 3)}},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{
+						{
+							Type:   corev1.NodeReady,
+							Status: corev1.ConditionTrue,
+						},
+					},
+				},
+			},
+		)
+		kubeClient.PrependReactor("get", "pods", getPodsReactor(staticPod))
+
+		kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, 1*time.Minute, informers.WithNamespace("test"))
+		fakeStaticPodOperatorClient := v1helpers.NewFakeStaticPodOperatorClient(
+			&operatorv1.StaticPodOperatorSpec{
+				OperatorSpec: operatorv1.OperatorSpec{
+					ManagementState: operatorv1.Managed,
+				},
+			},
+			&operatorv1.StaticPodOperatorStatus{
+				OperatorStatus: operatorv1.OperatorStatus{
+					LatestAvailableRevision: 3,
+				},
+				NodeStatuses: []operatorv1.NodeStatus{
+					{
+						NodeName:        "test-node-1",
+						CurrentRevision: 3,
+						TargetRevision:  0,
+					},
+				},
+			},
+			nil,
+			nil,
+		)
+
+		eventRecorder := events.NewRecorder(kubeClient.CoreV1().Events("test"), "test-operator", &corev1.ObjectReference{}, clocktesting.NewFakePassiveClock(time.Now()))
+		c := NewInstallerController(
+			"unit-test", "test", "test-pod",
+			[]revision.RevisionResource{{Name: "test-config"}},
+			[]revision.RevisionResource{{Name: "test-secret"}},
+			[]string{"/bin/true", "--foo=test", "--bar"},
+			kubeInformers,
+			kubeInformers,
+			fakeStaticPodOperatorClient,
+			kubeClient.CoreV1(),
+			kubeClient.CoreV1(),
+			kubeClient.CoreV1(),
+			eventRecorder,
+		)
+		c.ownerRefsFn = func(ctx context.Context, revision int32) ([]metav1.OwnerReference, error) {
+			return []metav1.OwnerReference{}, nil
+		}
+		c.installerPodImageFn = func() string { return "docker.io/foo/bar" }
+		c.installerBackOff = func(count int) time.Duration { return 0 }
+		c.fallbackBackOff = func(count int) time.Duration { return 0 }
+
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		kubeInformers.Start(stopCh)
+		kubeInformers.WaitForCacheSync(stopCh)
+
+		if err := c.Sync(context.TODO(), factory.NewSyncContext("InstallerController", eventRecorder)); err != nil {
+			t.Fatal(err)
+		}
+		_, currStatus, _, _ := fakeStaticPodOperatorClient.GetStaticPodOperatorState()
+		if currStatus.NodeStatuses[0].CurrentRevision != 3 {
+			t.Fatalf("expected current revision to stay 3 for a healthy node, got %d", currStatus.NodeStatuses[0].CurrentRevision)
+		}
+		if currStatus.NodeStatuses[0].TargetRevision != 0 {
+			t.Fatalf("expected target revision to stay 0 for a healthy node, got %d", currStatus.NodeStatuses[0].TargetRevision)
+		}
+	})
+}
+
+func TestManageInstallationPodsRequeuesOperandRepairUntilNodeEligible(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	kubeClient := fake.NewSimpleClientset(node)
+	kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+	c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	kubeInformers.Start(stopCh)
+	kubeInformers.WaitForCacheSync(stopCh)
+
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+	status := &operatorv1.StaticPodOperatorStatus{
+		OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: 3},
+		NodeStatuses: []operatorv1.NodeStatus{{
+			NodeName:        "test-node-1",
+			CurrentRevision: 3,
+		}},
+	}
+	spec := &operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}}
+
+	requeue, after, updated, _, err := c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("unexpected error while node is unschedulable: %v", err)
+	}
+	if !requeue || after != installerRetryCheckInterval {
+		t.Fatalf("expected a requeue after %s while node is unschedulable, got requeue=%v after=%s", installerRetryCheckInterval, requeue, after)
+	}
+	if updated != nil {
+		t.Fatalf("expected no status update while node is unschedulable, got %#v", updated)
+	}
+	if hasInstallerPodCreateAction(kubeClient.Actions()) {
+		t.Fatal("created an installer pod for an unschedulable node")
+	}
+
+	// The installer controller observes nodes through a bare informer, so a timer must
+	// cause this next sync after the node becomes schedulable.
+	cachedNode, exists, err := kubeInformers.Core().V1().Nodes().Informer().GetStore().GetByKey("test-node-1")
+	if err != nil {
+		t.Fatalf("failed to get cached node: %v", err)
+	}
+	if !exists {
+		t.Fatal("expected node in informer cache")
+	}
+	updatedNode := cachedNode.(*corev1.Node).DeepCopy()
+	updatedNode.Spec.Unschedulable = false
+	if err := kubeInformers.Core().V1().Nodes().Informer().GetStore().Update(updatedNode); err != nil {
+		t.Fatalf("failed to update cached node: %v", err)
+	}
+
+	now = now.Add(time.Second)
+	requeue, after, updated, _, err = c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("unexpected error after node became schedulable: %v", err)
+	}
+	if requeue || after != 0 {
+		t.Fatalf("expected node repair transition to update status without requeue, got requeue=%v after=%s", requeue, after)
+	}
+	if updated == nil || updated.CurrentRevision != 0 || updated.TargetRevision != 3 || updated.LastFailedReason != nodeStatusOperandMissingReason {
+		t.Fatalf("expected repair transition after node became schedulable, got %#v", updated)
+	}
+
+	transitionStatus := status.DeepCopy()
+	transitionStatus.NodeStatuses[0] = *updated
+	now = now.Add(time.Second)
+	cachedNode, exists, err = kubeInformers.Core().V1().Nodes().Informer().GetStore().GetByKey("test-node-1")
+	if err != nil {
+		t.Fatalf("failed to get cached node before retry: %v", err)
+	}
+	if !exists {
+		t.Fatal("expected node in informer cache before retry")
+	}
+	updatedNode = cachedNode.(*corev1.Node).DeepCopy()
+	updatedNode.Spec.Unschedulable = true
+	if err := kubeInformers.Core().V1().Nodes().Informer().GetStore().Update(updatedNode); err != nil {
+		t.Fatalf("failed to cordon cached node during repair backoff: %v", err)
+	}
+
+	requeue, after, _, _, err = c.manageInstallationPods(context.Background(), spec, transitionStatus)
+	if err != nil {
+		t.Fatalf("unexpected error while node became unschedulable during repair backoff: %v", err)
+	}
+	if !requeue || after != installerRetryCheckInterval {
+		t.Fatalf("expected requeue after %s while node is cordoned during repair backoff, got requeue=%v after=%s", installerRetryCheckInterval, requeue, after)
+	}
+	if hasInstallerPodCreateAction(kubeClient.Actions()) {
+		t.Fatal("created a repair installer after the node became unschedulable during backoff")
+	}
+
+	updatedNode.Spec.Unschedulable = false
+	if err := kubeInformers.Core().V1().Nodes().Informer().GetStore().Update(updatedNode); err != nil {
+		t.Fatalf("failed to uncordon cached node: %v", err)
+	}
+	now = now.Add(time.Second)
+	_, _, _, _, err = c.manageInstallationPods(context.Background(), spec, transitionStatus)
+	if err != nil {
+		t.Fatalf("unexpected error after node became schedulable again: %v", err)
+	}
+	if !hasInstallerPodCreateAction(kubeClient.Actions()) {
+		t.Fatal("expected a repair installer to be created after the node became schedulable")
+	}
+}
+
+func TestManageInstallationPodsCompletesReadyOperandOnlyWhenNodeReady(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		nodeReady             bool
+		nodeUnschedulable     bool
+		staticPodRevision     int
+		staticPodReady        bool
+		startupMonitorEnabled bool
+		wantCurrentRevision   int32
+		wantRequeue           bool
+	}{
+		{
+			name:                "ready target pod completes controller-owned repair",
+			nodeReady:           true,
+			nodeUnschedulable:   true,
+			staticPodRevision:   3,
+			staticPodReady:      true,
+			wantCurrentRevision: 3,
+		},
+		{
+			name:              "not-ready node keeps repair pending despite ready target pod",
+			nodeReady:         false,
+			staticPodRevision: 3,
+			staticPodReady:    true,
+			wantRequeue:       true,
+		},
+		{
+			name:              "cordoned and not-ready node keeps repair pending",
+			nodeReady:         false,
+			nodeUnschedulable: true,
+			staticPodRevision: 3,
+			staticPodReady:    true,
+			wantRequeue:       true,
+		},
+		{
+			name:                  "startup monitor owns repair completion",
+			nodeReady:             true,
+			nodeUnschedulable:     true,
+			staticPodRevision:     3,
+			staticPodReady:        true,
+			startupMonitorEnabled: true,
+			wantRequeue:           true,
+		},
+		{
+			name:              "ready pod at older revision does not complete repair",
+			nodeReady:         true,
+			nodeUnschedulable: true,
+			staticPodRevision: 2,
+			staticPodReady:    true,
+			wantRequeue:       true,
+		},
+		{
+			name:              "target pod that is not ready does not complete repair",
+			nodeReady:         true,
+			nodeUnschedulable: true,
+			staticPodRevision: 3,
+			staticPodReady:    false,
+			wantRequeue:       true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+				Spec:       corev1.NodeSpec{Unschedulable: tc.nodeUnschedulable},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				},
+			}
+			if !tc.nodeReady {
+				node.Status.Conditions[0].Status = corev1.ConditionFalse
+			}
+			staticPod := newStaticPod(mirrorPodNameForNode("test-pod", node.Name), tc.staticPodRevision, corev1.PodRunning, tc.staticPodReady)
+			kubeClient := fake.NewSimpleClientset(node, staticPod)
+			kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+			c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			kubeInformers.Start(stopCh)
+			kubeInformers.WaitForCacheSync(stopCh)
+
+			now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+			c.now = func() time.Time { return now }
+			c.startupMonitorEnabled = func() (bool, error) { return tc.startupMonitorEnabled, nil }
+			c.installerBackOff = func(int) time.Duration { return 0 }
+			lastFailedTime := metav1.NewTime(now.Add(-time.Minute))
+			status := &operatorv1.StaticPodOperatorStatus{
+				OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: 3},
+				NodeStatuses: []operatorv1.NodeStatus{{
+					NodeName:           node.Name,
+					TargetRevision:     3,
+					LastFailedRevision: 3,
+					LastFailedTime:     &lastFailedTime,
+					LastFailedCount:    1,
+					LastFailedReason:   nodeStatusOperandMissingReason,
+				}},
+			}
+			spec := &operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}}
+
+			requeue, after, updated, _, err := c.manageInstallationPods(context.Background(), spec, status)
+			if err != nil {
+				t.Fatalf("unexpected error checking the ready operand: %v", err)
+			}
+			if tc.wantRequeue {
+				if !requeue || after != installerRetryCheckInterval {
+					t.Fatalf("expected a requeue after %s, got requeue=%v after=%s", installerRetryCheckInterval, requeue, after)
+				}
+				if updated != nil {
+					t.Fatalf("expected no status update, got %#v", updated)
+				}
+			} else {
+				if requeue || after != 0 {
+					t.Fatalf("expected repair completion without requeue, got requeue=%v after=%s", requeue, after)
+				}
+				if updated == nil || updated.CurrentRevision != tc.wantCurrentRevision || updated.TargetRevision != 0 {
+					t.Fatalf("expected repair completion at revision %d, got %#v", tc.wantCurrentRevision, updated)
+				}
+			}
+			if hasInstallerPodCreateAction(kubeClient.Actions()) {
+				t.Fatal("created an installer while the node was ineligible")
+			}
+		})
+	}
+}
+
+func TestManageInstallationPodsKeepsRepairEligibilityAcrossInstallerFailure(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	kubeClient := fake.NewSimpleClientset(node)
+	kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+	c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	kubeInformers.Start(stopCh)
+	kubeInformers.WaitForCacheSync(stopCh)
+
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+	c.installerBackOff = func(int) time.Duration { return 0 }
+	lastFailedTime := metav1.NewTime(now.Add(-time.Minute))
+	status := &operatorv1.StaticPodOperatorStatus{
+		OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: 3},
+		NodeStatuses: []operatorv1.NodeStatus{{
+			NodeName:                 "test-node-1",
+			CurrentRevision:          0,
+			TargetRevision:           3,
+			LastFailedRevision:       3,
+			LastFailedTime:           &lastFailedTime,
+			LastFailedCount:          1,
+			LastFailedReason:         nodeStatusOperandMissingReason,
+			LastFailedRevisionErrors: []string{"static pod was missing"},
+		}},
+	}
+	spec := &operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}}
+
+	if err := c.ensureInstallerPod(context.Background(), spec, &status.NodeStatuses[0]); err != nil {
+		t.Fatalf("failed to create initial repair installer: %v", err)
+	}
+	requeue, after, updated, _, err := c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("unexpected error reconciling an existing repair installer on an unschedulable node: %v", err)
+	}
+	if !requeue || after != installerRetryCheckInterval {
+		t.Fatalf("expected the pending repair installer to be rechecked after %s while node is unschedulable, got requeue=%v after=%s", installerRetryCheckInterval, requeue, after)
+	}
+	if updated != nil {
+		t.Fatalf("expected pending installer to leave node status unchanged, got %#v", updated)
+	}
+
+	installerPod, err := kubeClient.CoreV1().Pods("test").Get(context.Background(), getInstallerPodName(&status.NodeStatuses[0]), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get repair installer: %v", err)
+	}
+	installerPod.Status.Phase = corev1.PodFailed
+	if _, err := kubeClient.CoreV1().Pods("test").Update(context.Background(), installerPod, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("failed to mark repair installer as failed: %v", err)
+	}
+
+	_, _, updated, _, err = c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("unexpected error reconciling failed repair installer: %v", err)
+	}
+	if updated == nil || updated.LastFailedReason != nodeStatusOperandMissingReason || updated.LastFailedCount != 2 {
+		t.Fatalf("expected failed repair to retain its eligibility marker and increment retries, got %#v", updated)
+	}
+
+	afterFailure := status.DeepCopy()
+	afterFailure.NodeStatuses[0] = *updated
+	now = now.Add(time.Second)
+	requeue, after, _, _, err = c.manageInstallationPods(context.Background(), spec, afterFailure)
+	if err != nil {
+		t.Fatalf("unexpected error checking eligibility for the replacement installer: %v", err)
+	}
+	if !requeue || after != installerRetryCheckInterval {
+		t.Fatalf("expected replacement installer to wait for node eligibility, got requeue=%v after=%s", requeue, after)
+	}
+	for _, action := range kubeClient.Actions() {
+		if action.GetVerb() != "create" || action.GetResource().Resource != "pods" {
+			continue
+		}
+		createdPod := action.(ktesting.CreateAction).GetObject().(*corev1.Pod)
+		if createdPod.Name == "installer-3-retry-2-test-node-1" {
+			t.Fatal("created a replacement repair installer while the node was unschedulable")
+		}
+	}
+}
+
+func TestManageInstallationPodsContinuesPastIneligibleOperandMissingNode(t *testing.T) {
+	cordonedNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "cordoned-node"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	eligibleNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "eligible-node"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	kubeClient := fake.NewSimpleClientset(cordonedNode, eligibleNode)
+	kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+	c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	kubeInformers.Start(stopCh)
+	kubeInformers.WaitForCacheSync(stopCh)
+
+	status := &operatorv1.StaticPodOperatorStatus{
+		OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: 3},
+		NodeStatuses: []operatorv1.NodeStatus{
+			{NodeName: "cordoned-node", CurrentRevision: 3},
+			{NodeName: "eligible-node", CurrentRevision: 2},
+		},
+	}
+	spec := &operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}}
+
+	requeue, after, updated, _, err := c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("unexpected error scanning past the cordoned node: %v", err)
+	}
+	if requeue || after != 0 {
+		t.Fatalf("expected the eligible node to proceed without a timed requeue, got requeue=%v after=%s", requeue, after)
+	}
+	if updated == nil || updated.NodeName != "eligible-node" || updated.TargetRevision != 3 {
+		t.Fatalf("expected eligible node to start revision 3 after skipping cordoned node, got %#v", updated)
+	}
+}
+
+func TestManageInstallationPodsRequeuesTransientOperandGetError(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	staticPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod-test-node-1",
+			Namespace: "test",
+			Labels:    map[string]string{revisionLabel: "3"},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	kubeClient := fake.NewSimpleClientset(node, staticPod)
+	staticPodGetCount := 0
+	kubeClient.PrependReactor("get", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.(ktesting.GetAction).GetName() != staticPod.Name {
+			return false, nil, nil
+		}
+		staticPodGetCount++
+		if staticPodGetCount == 3 {
+			return true, nil, errors.NewInternalError(fmt.Errorf("temporary API error"))
+		}
+		return true, staticPod, nil
+	})
+	kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+	c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	kubeInformers.Start(stopCh)
+	kubeInformers.WaitForCacheSync(stopCh)
+
+	status := &operatorv1.StaticPodOperatorStatus{
+		OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: 3},
+		NodeStatuses: []operatorv1.NodeStatus{{
+			NodeName:        "test-node-1",
+			CurrentRevision: 3,
+		}},
+	}
+	spec := &operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}}
+
+	requeue, after, updated, _, err := c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("expected transient Pod GET error to be retried without failing sync, got %v", err)
+	}
+	if !requeue || after != installerRetryCheckInterval {
+		t.Fatalf("expected a requeue after %s for transient Pod GET error, got requeue=%v after=%s", installerRetryCheckInterval, requeue, after)
+	}
+	if updated != nil {
+		t.Fatalf("expected no status update for a transient Pod GET error, got %#v", updated)
+	}
+	if staticPodGetCount != 3 {
+		t.Fatalf("expected the transient error on the operand check after two scheduling checks, got %d Pod GETs", staticPodGetCount)
+	}
+}
+
+func TestNewNodeStateForInstallInProgressRetriesWhenStaticPodDoesNotAppear(t *testing.T) {
+	finishedAt := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	now := finishedAt.Add(installerStaticPodWaitTimeout - 5*time.Second)
+	installerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "installer-1-retry-1-test-node-1",
+			Namespace:         "test",
+			CreationTimestamp: metav1.NewTime(finishedAt),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	kubeClient := fake.NewSimpleClientset(node, installerPod)
+	kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+	c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	kubeInformers.Start(stopCh)
+	kubeInformers.WaitForCacheSync(stopCh)
+	c.now = func() time.Time { return now }
+
+	lastFailedTime := metav1.NewTime(finishedAt.Add(-time.Minute))
+	current := &operatorv1.NodeStatus{
+		NodeName:                 "test-node-1",
+		CurrentRevision:          0,
+		TargetRevision:           1,
+		LastFailedRevision:       1,
+		LastFailedTime:           &lastFailedTime,
+		LastFailedCount:          1,
+		LastFailedReason:         nodeStatusOperandMissingReason,
+		LastFailedRevisionErrors: []string{"static pod was missing"},
+	}
+
+	status, installerPodFailed, reason, after, err := c.newNodeStateForInstallInProgress(context.Background(), current, 1)
+	if err != nil {
+		t.Fatalf("unexpected error while waiting for the static pod: %v", err)
+	}
+	if installerPodFailed || after != 5*time.Second || status != current {
+		t.Fatalf("expected a five second requeue without changing status, got failed=%v after=%s status=%#v", installerPodFailed, after, status)
+	}
+	if reason != "static pod is pending" {
+		t.Fatalf("expected pending reason, got %q", reason)
+	}
+
+	now = finishedAt.Add(installerStaticPodWaitTimeout + time.Second)
+	status, installerPodFailed, reason, after, err = c.newNodeStateForInstallInProgress(context.Background(), current, 1)
+	if err != nil {
+		t.Fatalf("unexpected error after the static pod wait timed out: %v", err)
+	}
+	if !installerPodFailed || after != 0 {
+		t.Fatalf("expected installer retry after timeout, got failed=%v after=%s", installerPodFailed, after)
+	}
+	if status.LastFailedRevision != 1 || status.LastFailedCount != 2 || status.LastFailedReason != nodeStatusOperandMissingReason {
+		t.Fatalf("expected timeout to record an installer failure and increment retry count, got %#v", status)
+	}
+	if status.LastFailedTime == nil || !status.LastFailedTime.Time.Equal(now) {
+		t.Fatalf("expected timeout time %s to be recorded, got %#v", now, status.LastFailedTime)
+	}
+	if !strings.Contains(reason, "did not reach revision 1") {
+		t.Fatalf("expected timeout reason to describe the missing revision, got %q", reason)
+	}
+}
+
+func TestNewNodeStateForInstallInProgressRequiresReadyNodeForOperandRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		nodeReady         bool
+		nodeUnschedulable bool
+		wantComplete      bool
+	}{
+		{
+			name:      "not-ready node does not accept stale ready mirror pod status",
+			nodeReady: false,
+		},
+		{
+			name:              "cordoned but ready node can complete repair",
+			nodeReady:         true,
+			nodeUnschedulable: true,
+			wantComplete:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+				Spec:       corev1.NodeSpec{Unschedulable: tc.nodeUnschedulable},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				},
+			}
+			if !tc.nodeReady {
+				node.Status.Conditions[0].Status = corev1.ConditionFalse
+			}
+
+			current := &operatorv1.NodeStatus{
+				NodeName:           node.Name,
+				TargetRevision:     3,
+				LastFailedRevision: 3,
+				LastFailedTime:     &metav1.Time{Time: now.Add(-time.Minute)},
+				LastFailedCount:    1,
+				LastFailedReason:   nodeStatusOperandMissingReason,
+			}
+			installerPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              getInstallerPodName(current),
+					Namespace:         "test",
+					CreationTimestamp: metav1.NewTime(now.Add(-time.Minute)),
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+			}
+			staticPod := newStaticPod(mirrorPodNameForNode("test-pod", node.Name), 3, corev1.PodRunning, true)
+			kubeClient := fake.NewSimpleClientset(node, installerPod, staticPod)
+			kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+			c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+			c.now = func() time.Time { return now }
+
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			kubeInformers.Start(stopCh)
+			kubeInformers.WaitForCacheSync(stopCh)
+
+			status, installerPodFailed, reason, after, err := c.newNodeStateForInstallInProgress(context.Background(), current, 3)
+			if err != nil {
+				t.Fatalf("unexpected error checking repair completion: %v", err)
+			}
+			if tc.wantComplete {
+				if installerPodFailed || after != 0 {
+					t.Fatalf("expected repair completion without a requeue, got failed=%v after=%s", installerPodFailed, after)
+				}
+				if status.CurrentRevision != 3 || status.TargetRevision != 0 {
+					t.Fatalf("expected the ready, cordoned node to complete revision 3, got %#v", status)
+				}
+				return
+			}
+
+			if installerPodFailed || after != installerRetryCheckInterval || status != current {
+				t.Fatalf("expected stale Ready pod status to remain pending with a bounded requeue, got failed=%v after=%s status=%#v", installerPodFailed, after, status)
+			}
+			if !strings.Contains(reason, "node is not Ready") {
+				t.Fatalf("expected the pending reason to identify the NotReady node, got %q", reason)
+			}
+		})
+	}
+}
+
+func TestNewNodeStateForInstallInProgressBoundsRepairWhenStaticPodStaysNotReady(t *testing.T) {
+	finishedAt := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	now := finishedAt.Add(time.Minute)
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-node-1"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	current := &operatorv1.NodeStatus{
+		NodeName:           node.Name,
+		TargetRevision:     3,
+		LastFailedRevision: 3,
+		LastFailedTime:     &metav1.Time{Time: finishedAt.Add(-time.Minute)},
+		LastFailedCount:    1,
+		LastFailedReason:   nodeStatusOperandMissingReason,
+	}
+	installerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              getInstallerPodName(current),
+			Namespace:         "test",
+			CreationTimestamp: metav1.NewTime(finishedAt),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	staticPod := newStaticPod(mirrorPodNameForNode("test-pod", node.Name), 3, corev1.PodRunning, false)
+	kubeClient := fake.NewSimpleClientset(node, installerPod, staticPod)
+	kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+	c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+	c.now = func() time.Time { return now }
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	kubeInformers.Start(stopCh)
+	kubeInformers.WaitForCacheSync(stopCh)
+
+	status, installerPodFailed, reason, after, err := c.newNodeStateForInstallInProgress(context.Background(), current, 3)
+	if err != nil {
+		t.Fatalf("unexpected error waiting for the target static pod: %v", err)
+	}
+	if installerPodFailed || after != installerRetryCheckInterval || status != current {
+		t.Fatalf("expected the target pod to remain pending with a bounded requeue, got failed=%v after=%s status=%#v", installerPodFailed, after, status)
+	}
+	if reason != "static pod is not ready" {
+		t.Fatalf("expected the reason to describe the not-ready static pod, got %q", reason)
+	}
+
+	now = finishedAt.Add(installerStaticPodWaitTimeout + time.Second)
+	status, installerPodFailed, reason, after, err = c.newNodeStateForInstallInProgress(context.Background(), current, 3)
+	if err != nil {
+		t.Fatalf("unexpected error after the static pod wait timed out: %v", err)
+	}
+	if !installerPodFailed || after != 0 {
+		t.Fatalf("expected the bounded wait to record a failed repair attempt, got failed=%v after=%s", installerPodFailed, after)
+	}
+	if status.LastFailedRevision != 3 || status.LastFailedCount != 2 || status.LastFailedReason != nodeStatusOperandMissingReason {
+		t.Fatalf("expected timeout to retain the repair marker and increment retry count, got %#v", status)
+	}
+	if !strings.Contains(reason, "did not reach revision 3") {
+		t.Fatalf("expected timeout reason to describe the unreached revision, got %q", reason)
+	}
+}
+
+func TestManageInstallationPodsContinuesPastDeferredRepairTransition(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	notReadyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "repair-node"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+		},
+	}
+	progressingNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "progressing-node"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	repairNodeStatus := operatorv1.NodeStatus{
+		NodeName:           notReadyNode.Name,
+		TargetRevision:     3,
+		LastFailedRevision: 3,
+		LastFailedTime:     &metav1.Time{Time: now.Add(-time.Minute)},
+		LastFailedCount:    1,
+		LastFailedReason:   nodeStatusOperandMissingReason,
+	}
+	progressingNodeStatus := operatorv1.NodeStatus{
+		NodeName:        progressingNode.Name,
+		CurrentRevision: 2,
+		TargetRevision:  3,
+	}
+	installerPods := []*corev1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              getInstallerPodName(&repairNodeStatus),
+				Namespace:         "test",
+				CreationTimestamp: metav1.NewTime(now.Add(-time.Minute)),
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              getInstallerPodName(&progressingNodeStatus),
+				Namespace:         "test",
+				CreationTimestamp: metav1.NewTime(now.Add(-time.Minute)),
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
+	}
+	staticPods := []*corev1.Pod{
+		newStaticPod(mirrorPodNameForNode("test-pod", notReadyNode.Name), 3, corev1.PodRunning, false),
+		newStaticPod(mirrorPodNameForNode("test-pod", progressingNode.Name), 3, corev1.PodRunning, true),
+	}
+	objects := []runtime.Object{notReadyNode, progressingNode}
+	for _, pod := range installerPods {
+		objects = append(objects, pod)
+	}
+	for _, pod := range staticPods {
+		objects = append(objects, pod)
+	}
+	kubeClient := fake.NewSimpleClientset(objects...)
+	kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Minute, informers.WithNamespace("test"))
+	c := newInstallerControllerForRequeueTest(kubeClient, kubeInformers)
+	c.now = func() time.Time { return now }
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	kubeInformers.Start(stopCh)
+	kubeInformers.WaitForCacheSync(stopCh)
+
+	status := &operatorv1.StaticPodOperatorStatus{
+		OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: 3},
+		NodeStatuses:   []operatorv1.NodeStatus{repairNodeStatus, progressingNodeStatus},
+	}
+	spec := &operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}}
+
+	requeue, after, updated, _, err := c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("unexpected error reconciling a repair and another in-progress node: %v", err)
+	}
+	if requeue || after != 0 {
+		t.Fatalf("expected the progressing node status to be persisted before a timer requeue, got requeue=%v after=%s", requeue, after)
+	}
+	if updated == nil || updated.NodeName != progressingNode.Name || updated.CurrentRevision != 3 || updated.TargetRevision != 0 {
+		t.Fatalf("expected the other in-progress node to complete while the repair is deferred, got %#v", updated)
+	}
+
+	status.NodeStatuses[1] = *updated
+	requeue, after, updated, _, err = c.manageInstallationPods(context.Background(), spec, status)
+	if err != nil {
+		t.Fatalf("unexpected error after reconciling the other in-progress node: %v", err)
+	}
+	if !requeue || after != installerRetryCheckInterval || updated != nil {
+		t.Fatalf("expected the deferred repair to be rechecked after %s, got requeue=%v after=%s updated=%#v", installerRetryCheckInterval, requeue, after, updated)
+	}
+}
+
+func newInstallerControllerForRequeueTest(kubeClient *fake.Clientset, kubeInformers informers.SharedInformerFactory) *InstallerController {
+	operatorClient := v1helpers.NewFakeStaticPodOperatorClient(
+		&operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}},
+		&operatorv1.StaticPodOperatorStatus{},
+		nil,
+		nil,
+	)
+	eventRecorder := events.NewRecorder(kubeClient.CoreV1().Events("test"), "test-operator", &corev1.ObjectReference{}, clocktesting.NewFakePassiveClock(time.Now()))
+	c := NewInstallerController(
+		"unit-test", "test", "test-pod",
+		[]revision.RevisionResource{{Name: "test-config"}},
+		[]revision.RevisionResource{{Name: "test-secret"}},
+		[]string{"/bin/true"},
+		kubeInformers,
+		kubeInformers,
+		operatorClient,
+		kubeClient.CoreV1(),
+		kubeClient.CoreV1(),
+		kubeClient.CoreV1(),
+		eventRecorder,
+	)
+	c.ownerRefsFn = func(context.Context, int32) ([]metav1.OwnerReference, error) {
+		return []metav1.OwnerReference{}, nil
+	}
+	c.installerPodImageFn = func() string { return "docker.io/foo/bar" }
+	c.installerBackOff = func(int) time.Duration { return 0 }
+	c.fallbackBackOff = func(int) time.Duration { return 0 }
+	return c
+}
+
+func hasInstallerPodCreateAction(actions []ktesting.Action) bool {
+	for _, action := range actions {
+		if action.GetVerb() != "create" || action.GetResource().Resource != "pods" {
+			continue
+		}
+		pod := action.(ktesting.CreateAction).GetObject().(*corev1.Pod)
+		if strings.HasPrefix(pod.Name, "installer-") {
+			return true
+		}
+	}
+	return false
 }
 
 func TestCreateInstallerPod(t *testing.T) {
