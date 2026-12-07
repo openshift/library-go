@@ -137,6 +137,11 @@ func TestNewRoundTripperValidation(t *testing.T) {
 			wantErr: "WithTLSCipherSuites requires at least one cipher suite",
 		},
 		{
+			name:    "empty TLS curve preferences",
+			opts:    []Option{WithTLSCurvePreferences(nil)},
+			wantErr: "WithTLSCurvePreferences requires at least one curve",
+		},
+		{
 			name:    "nil CA content provider",
 			opts:    []Option{WithCAContentProvider(nil)},
 			wantErr: "CA content provider must not be nil",
@@ -343,15 +348,18 @@ func TestTransportTLSProfile(t *testing.T) {
 		tlsConfig := underlyingTransport(t, roundTripper).TLSClientConfig
 		assert.Equal(t, libcrypto.DefaultTLSVersion(), tlsConfig.MinVersion)
 		assert.Equal(t, libcrypto.DefaultCiphers(), tlsConfig.CipherSuites)
+		assert.Equal(t, libcrypto.DefaultCurvePreferences(), tlsConfig.CurvePreferences)
 	})
 
 	t.Run("configured profile", func(t *testing.T) {
-		roundTripper, err := NewRoundTripper(WithTLSMinVersion(tls.VersionTLS13), WithTLSCipherSuites(cipherSuites))
+		curves := []tls.CurveID{tls.CurveP521}
+		roundTripper, err := NewRoundTripper(WithTLSMinVersion(tls.VersionTLS13), WithTLSCipherSuites(cipherSuites), WithTLSCurvePreferences(curves))
 		require.NoError(t, err)
 
 		tlsConfig := underlyingTransport(t, roundTripper).TLSClientConfig
 		assert.Equal(t, uint16(tls.VersionTLS13), tlsConfig.MinVersion)
 		assert.Equal(t, cipherSuites, tlsConfig.CipherSuites)
+		assert.Equal(t, curves, tlsConfig.CurvePreferences)
 	})
 
 	t.Run("last option wins when specified multiple times", func(t *testing.T) {
@@ -410,6 +418,29 @@ func TestTransportTLSProfile(t *testing.T) {
 		require.NoError(t, err)
 
 		assertGetFails(t, roundTripper, server.URL)
+	})
+
+	// By default the transport must refuse a server that offers only the
+	// 256-bit classical groups, and an explicit curve list must override that.
+	t.Run("default curves refuse a 256-bit-only server", func(t *testing.T) {
+		ca := newTestCA(t, "weak-curve-ca")
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+			response.WriteHeader(http.StatusOK)
+		}))
+		server.TLS = &tls.Config{
+			Certificates:     []tls.Certificate{ca.serverCertificate},
+			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+		}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+
+		defaults, err := NewRoundTripper(WithCAData("server-ca", ca.pem))
+		require.NoError(t, err)
+		assertGetFails(t, defaults, server.URL)
+
+		override, err := NewRoundTripper(WithCAData("server-ca", ca.pem), WithTLSCurvePreferences([]tls.CurveID{tls.CurveP256}))
+		require.NoError(t, err)
+		assertGetSucceeds(t, override, server.URL)
 	})
 }
 

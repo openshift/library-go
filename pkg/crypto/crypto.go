@@ -359,6 +359,43 @@ func DefaultCiphers() []uint16 {
 	}
 }
 
+// defaultTLSGroups is the TLS key exchange group list used by components that
+// have no explicit group configuration: the post-quantum hybrids first, then
+// secp384r1 and secp521r1 as the classical fallback. The 256-bit classical
+// groups X25519 and secp256r1 are deliberately absent (NSA advisory PP-26-4956).
+var defaultTLSGroups = []configv1.TLSGroup{
+	configv1.TLSGroupX25519MLKEM768,
+	configv1.TLSGroupSecP256r1MLKEM768,
+	configv1.TLSGroupSecP384r1MLKEM1024,
+	configv1.TLSGroupSecP384r1,
+	configv1.TLSGroupSecP521r1,
+}
+
+// DefaultTLSGroups returns the TLS key exchange groups a component should use
+// when it has no explicit group configuration, in preference order. When the Go
+// runtime is in FIPS mode, groups that are not FIPS-approved are dropped (see
+// FIPSApprovedTLSGroups).
+//
+// Components that honor a TLSSecurityProfile should use the profile's groups
+// instead; this list is the fallback for when no groups are configured.
+func DefaultTLSGroups() []configv1.TLSGroup {
+	return defaultTLSGroupsForFIPS(IsFIPSEnabled())
+}
+
+func defaultTLSGroupsForFIPS(fips bool) []configv1.TLSGroup {
+	if fips {
+		return FIPSApprovedTLSGroups(defaultTLSGroups)
+	}
+	return slices.Clone(defaultTLSGroups)
+}
+
+// DefaultCurvePreferences returns DefaultTLSGroups as tls.CurveID values,
+// suitable for tls.Config.CurvePreferences.
+func DefaultCurvePreferences() []tls.CurveID {
+	curves, _ := TLSGroupsToCurveIDs(DefaultTLSGroups())
+	return curves
+}
+
 // SecureTLSConfig enforces the default minimum security settings for the cluster.
 func SecureTLSConfig(config *tls.Config) *tls.Config {
 	if config.MinVersion == 0 {
@@ -368,6 +405,9 @@ func SecureTLSConfig(config *tls.Config) *tls.Config {
 	config.PreferServerCipherSuites = true
 	if len(config.CipherSuites) == 0 {
 		config.CipherSuites = DefaultCiphers()
+	}
+	if len(config.CurvePreferences) == 0 {
+		config.CurvePreferences = DefaultCurvePreferences()
 	}
 	return config
 }

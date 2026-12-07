@@ -53,6 +53,9 @@ func SetRecommendedServingInfoDefaults(config *configv1.ServingInfo) {
 	if len(config.CipherSuites) == 0 {
 		config.CipherSuites = crypto.CipherSuitesToNamesOrDie(crypto.DefaultCiphers())
 	}
+	if len(config.CurvePreferences) == 0 {
+		config.CurvePreferences, _ = crypto.TLSGroupsToCurvePreferences(crypto.DefaultTLSGroups())
+	}
 }
 
 func SetRecommendedGenericAPIServerConfigDefaults(config *configv1.GenericAPIServerConfig) {

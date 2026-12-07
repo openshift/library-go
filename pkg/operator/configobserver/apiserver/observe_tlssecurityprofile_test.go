@@ -188,8 +188,7 @@ func TestObserveTLSSecurityProfile(t *testing.T) {
 
 func TestObserveTLSSecurityProfileWithGroupPaths(t *testing.T) {
 	// The observer FIPS-filters groups, so expectations differ by runtime mode.
-	// Under fips140=on, X25519MLKEM768 and X25519 are dropped; only the NIST
-	// P-curves survive.
+	// Under fips140=on only secp384r1, secp521r1 and SecP384r1MLKEM1024 survive.
 	fips := crypto.IsFIPSEnabled()
 	pick := func(nonFIPS, fipsMode []string) []string {
 		if fips {
@@ -199,7 +198,7 @@ func TestObserveTLSSecurityProfileWithGroupPaths(t *testing.T) {
 	}
 	defaultGroups := pick(
 		[]string{"X25519MLKEM768", "X25519", "secp256r1", "secp384r1"},
-		[]string{"secp256r1", "secp384r1"},
+		[]string{"secp384r1"},
 	)
 
 	testCases := []struct {
@@ -261,8 +260,31 @@ func TestObserveTLSSecurityProfileWithGroupPaths(t *testing.T) {
 					},
 				},
 			},
-			// Under FIPS the non-approved X25519 is dropped, leaving secp256r1.
-			expectedGroups: pick([]string{"X25519", "secp256r1"}, []string{"secp256r1"}),
+			// Under FIPS both 256-bit groups are dropped, leaving an empty list.
+			expectedGroups: pick([]string{"X25519", "secp256r1"}, []string{}),
+		},
+		{
+			// Under FIPS the P-384 hybrid and secp521r1 survive; the others are dropped.
+			name: "CustomProfileMixedHybrids",
+			config: &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileCustomType,
+				Custom: &configv1.CustomTLSProfile{
+					TLSProfileSpec: configv1.TLSProfileSpec{
+						MinTLSVersion: configv1.VersionTLS12,
+						Ciphers:       []string{"ECDHE-RSA-AES128-GCM-SHA256"},
+						Groups: []configv1.TLSGroup{
+							configv1.TLSGroupX25519MLKEM768,
+							configv1.TLSGroupSecP256r1MLKEM768,
+							configv1.TLSGroupSecP384r1MLKEM1024,
+							configv1.TLSGroupSecP521r1,
+						},
+					},
+				},
+			},
+			expectedGroups: pick(
+				[]string{"X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "secp521r1"},
+				[]string{"SecP384r1MLKEM1024", "secp521r1"},
+			),
 		},
 		{
 			// Under FIPS the ML-KEM hybrid is dropped, leaving an empty list.
@@ -733,7 +755,7 @@ func TestObserveTLSSecurityProfileWithGroupsConversion(t *testing.T) {
 				[]string{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"},
 				[]configv1.TLSGroup{
 					configv1.TLSGroupX25519,         // Not FIPS compliant (filtered out)
-					configv1.TLSGroupSecP256r1,      // FIPS compliant (kept)
+					configv1.TLSGroupSecP256r1,      // 256-bit curve (filtered out)
 					configv1.TLSGroupSecP384r1,      // FIPS compliant (kept)
 					configv1.TLSGroupX25519MLKEM768, // Not FIPS compliant (filtered out)
 				},
@@ -755,13 +777,11 @@ func TestObserveTLSSecurityProfileWithGroupsConversion(t *testing.T) {
 					"TLS_AES_256_GCM_SHA384",
 				}, cipherSuitesPath...)
 				setNestedStringSliceOrPanic(config, []string{
-					string(configv1.TLSGroupSecP256r1),
 					string(configv1.TLSGroupSecP384r1),
 				}, groupsPath...)
 				return config, nil
 			},
 			expectedCurvePrefs: groupsToCurvePrefs(t, []configv1.TLSGroup{
-				configv1.TLSGroupSecP256r1,
 				configv1.TLSGroupSecP384r1,
 			}),
 			expectedMinVersion: string(configv1.VersionTLS12),
@@ -772,7 +792,7 @@ func TestObserveTLSSecurityProfileWithGroupsConversion(t *testing.T) {
 			expectError: true,
 			expectedErrorStrings: func(minTLSVersionPath, cipherSuitesPath, curvePreferencesPath []string) []string {
 				return []string{
-					"TLS groups filtered out from custom profile: [X25519 X25519MLKEM768]",
+					"TLS groups filtered out from custom profile: [X25519 secp256r1 X25519MLKEM768]",
 				}
 			},
 		},

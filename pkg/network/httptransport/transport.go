@@ -37,6 +37,7 @@ type Config struct {
 	disableHTTP2       bool
 	tlsMinVersion      uint16
 	tlsCipherSuites    []uint16
+	tlsCurves          []tls.CurveID
 }
 
 // WithCAContentProvider adds a CA content provider to the transport's trust pool.
@@ -169,6 +170,21 @@ func WithTLSCipherSuites(cipherSuites []uint16) Option {
 	}
 }
 
+// WithTLSCurvePreferences sets the key exchange groups the transport offers.
+// Without it, the transport offers crypto.DefaultCurvePreferences, which excludes
+// the 256-bit classical groups X25519 and P-256. Use it only for peers that
+// cannot negotiate any of the default groups. It may be supplied multiple times;
+// the last one wins.
+func WithTLSCurvePreferences(curves []tls.CurveID) Option {
+	return func(config *Config) error {
+		if len(curves) == 0 {
+			return errors.New("WithTLSCurvePreferences requires at least one curve")
+		}
+		config.tlsCurves = append([]tls.CurveID(nil), curves...)
+		return nil
+	}
+}
+
 // WithDisabledHTTP2 restricts the transport to HTTP/1.1, including after CA reload.
 // Use it when an HTTPS proxy advertises HTTP/2 but requires HTTP/1.1 CONNECT.
 func WithDisabledHTTP2() Option {
@@ -247,13 +263,17 @@ func (config *Config) newHTTPTransport() (*http.Transport, error) {
 	// The slices taken from config are never modified after the options are
 	// applied, so the transports can share them.
 	tlsConfig := &tls.Config{
-		RootCAs:      rootCAs,
-		Certificates: config.clientCertificates,
-		MinVersion:   cmp.Or(config.tlsMinVersion, libcrypto.DefaultTLSVersion()),
-		CipherSuites: config.tlsCipherSuites,
+		RootCAs:          rootCAs,
+		Certificates:     config.clientCertificates,
+		MinVersion:       cmp.Or(config.tlsMinVersion, libcrypto.DefaultTLSVersion()),
+		CipherSuites:     config.tlsCipherSuites,
+		CurvePreferences: config.tlsCurves,
 	}
 	if len(tlsConfig.CipherSuites) == 0 {
 		tlsConfig.CipherSuites = libcrypto.DefaultCiphers()
+	}
+	if len(tlsConfig.CurvePreferences) == 0 {
+		tlsConfig.CurvePreferences = libcrypto.DefaultCurvePreferences()
 	}
 
 	if config.disableHTTP2 {
