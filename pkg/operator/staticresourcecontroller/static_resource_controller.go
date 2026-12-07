@@ -148,39 +148,20 @@ func (c *StaticResourceController) WithPrecondition(precondition StaticResources
 	return c
 }
 
-// WithConditionalResources adds a set of manifests to be created when the shouldCreateFnArg is true and should be
-// deleted when the shouldDeleteFnArg is true.
-// If shouldCreateFnArg is nil, then it is always create.
-// If shouldDeleteFnArg is nil, then it is !shouldCreateFnArg
-//  1. shouldCreateFnArg == true && shouldDeleteFnArg == true - produces an error
-//  2. shouldCreateFnArg == false && shouldDeleteFnArg == false - does nothing as expected
-//  3. shouldCreateFnArg == true applies the manifests
-//  4. shouldDeleteFnArg == true deletes the manifests
+// WithConditionalResources adds a set of manifests to apply or delete based on
+// decisions evaluated once per reconciliation. A nil shouldCreateFnArg defaults
+// the create decision to true. A nil shouldDeleteFnArg uses the inverse of the
+// create decision from the same reconciliation.
+// If both decisions are true, reconciliation reports an error for the set.
+// If both are false, the set is left untouched.
 func (c *StaticResourceController) WithConditionalResources(manifests resourceapply.AssetFunc, files []string, shouldCreateFnArg, shouldDeleteFnArg resourceapply.ConditionalFunction) *StaticResourceController {
-	var shouldCreateFn resourceapply.ConditionalFunction
-	if shouldCreateFnArg == nil {
-		shouldCreateFn = func() bool {
-			return true
-		}
-	} else {
-		shouldCreateFn = shouldCreateFnArg
-	}
-
-	var shouldDeleteFn resourceapply.ConditionalFunction
-	if shouldDeleteFnArg == nil {
-		shouldDeleteFn = func() bool {
-			return !shouldCreateFn()
-		}
-	} else {
-		shouldDeleteFn = shouldDeleteFnArg
-	}
-
 	c.manifests = append(c.manifests, conditionalManifests{
-		shouldCreateFn: shouldCreateFn,
-		shouldDeleteFn: shouldDeleteFn,
+		shouldCreateFn: shouldCreateFnArg,
+		shouldDeleteFn: shouldDeleteFnArg,
 		manifests:      manifests,
 		files:          files,
 	})
+
 	return c
 }
 
@@ -320,8 +301,15 @@ func (c *StaticResourceController) Sync(ctx context.Context, syncContext factory
 	errors := []error{}
 	var notFoundErrorsCount int
 	for _, conditionalManifest := range c.manifests {
-		shouldCreate := conditionalManifest.shouldCreateFn()
-		shouldDelete := conditionalManifest.shouldDeleteFn()
+		shouldCreate := true
+		if conditionalManifest.shouldCreateFn != nil {
+			shouldCreate = conditionalManifest.shouldCreateFn()
+		}
+
+		shouldDelete := !shouldCreate
+		if conditionalManifest.shouldDeleteFn != nil {
+			shouldDelete = conditionalManifest.shouldDeleteFn()
+		}
 
 		var directResourceResults []resourceapply.ApplyResult
 
