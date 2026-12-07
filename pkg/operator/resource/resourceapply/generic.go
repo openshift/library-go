@@ -38,9 +38,9 @@ type ApplyResult struct {
 	Error   error
 }
 
-// ConditionalFunction provides needed dependency for a resource on another condition instead of blindly creating
-// a resource. This conditional function can also be used to delete the resource when not needed
-type ConditionalFunction func() bool
+// ConditionalFunction reports whether a resource should be applied or deleted.
+// An error means the decision could not be made.
+type ConditionalFunction func() (bool, error)
 
 type ClientHolder struct {
 	kubeClient          kubernetes.Interface
