@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	operatorv1 "github.com/openshift/api/operator/v1"
 	applyoperatorv1 "github.com/openshift/client-go/operator/applyconfigurations/operator/v1"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
@@ -35,9 +36,14 @@ type RevisionController struct {
 	// secrets is a list of secrets that are directly copied for the current values. A different actor/controller modifies these.
 	secrets []RevisionResource
 
-	operatorClient  v1helpers.OperatorClient
-	configMapGetter corev1client.ConfigMapsGetter
-	secretGetter    corev1client.SecretsGetter
+	operatorClient v1helpers.OperatorClient
+	// cachedConfigMapGetter and cachedSecretGetter read from the informer cache, they are only used to detect that
+	// there might be work to do.
+	cachedConfigMapGetter corev1client.ConfigMapsGetter
+	cachedSecretGetter    corev1client.SecretsGetter
+	// liveConfigMapGetter and liveSecretGetter read from the API server, they are used for every decision that leads to a write.
+	liveConfigMapGetter corev1client.ConfigMapsGetter
+	liveSecretGetter    corev1client.SecretsGetter
 
 	revisionPrecondition   PreconditionFunc
 	revisionReadinessCheck ReadinessCheckFunc
@@ -64,6 +70,8 @@ func NewRevisionController(
 	operatorClient v1helpers.OperatorClient,
 	configMapGetter corev1client.ConfigMapsGetter,
 	secretGetter corev1client.SecretsGetter,
+	liveConfigMapGetter corev1client.ConfigMapsGetter,
+	liveSecretGetter corev1client.SecretsGetter,
 	eventRecorder events.Recorder,
 	revisionPrecondition PreconditionFunc,
 	revisionReadinessCheck ReadinessCheckFunc,
@@ -86,8 +94,10 @@ func NewRevisionController(
 		secrets:                secrets,
 
 		operatorClient:         operatorClient,
-		configMapGetter:        configMapGetter,
-		secretGetter:           secretGetter,
+		cachedConfigMapGetter:  configMapGetter,
+		cachedSecretGetter:     secretGetter,
+		liveConfigMapGetter:    liveConfigMapGetter,
+		liveSecretGetter:       liveSecretGetter,
 		revisionPrecondition:   revisionPrecondition,
 		revisionReadinessCheck: revisionReadinessCheck,
 	}
@@ -110,7 +120,10 @@ func NewRevisionController(
 // createRevisionIfNeeded takes care of creating content for the static pods to use.
 // returns whether or not requeue and if an error happened when updating status. Normally it updates status itself.
 func (c RevisionController) createRevisionIfNeeded(ctx context.Context, recorder events.Recorder, currentLastAvailableRevision int32) error {
-	isLatestRevisionCurrent, requiredIsNotFound, reason := c.isLatestRevisionCurrent(ctx, currentLastAvailableRevision)
+	isLatestRevisionCurrent, requiredIsNotFound, reason, err := c.isLatestRevisionCurrent(ctx, c.liveConfigMapGetter, c.liveSecretGetter, currentLastAvailableRevision)
+	if err != nil {
+		return err
+	}
 
 	// check to make sure that the latestRevision has the exact content we expect.  No mutation here, so we start creating the next Revision only when it is required
 	if isLatestRevisionCurrent {
@@ -120,7 +133,6 @@ func (c RevisionController) createRevisionIfNeeded(ctx context.Context, recorder
 
 	nextRevision := currentLastAvailableRevision + 1
 	var createdNewRevision bool
-	var err error
 	// check to make sure no new revision is created when a required object is missing
 	if requiredIsNotFound {
 		err = fmt.Errorf("%v", reason)
@@ -154,20 +166,27 @@ func nameFor(name string, revision int32) string {
 	return fmt.Sprintf("%s-%d", name, revision)
 }
 
-// isLatestRevisionCurrent returns whether the latest revision is up to date and an optional reason
-func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, revision int32) (bool, bool, string) {
+// isLatestRevisionCurrent returns whether the latest revision is up to date and an optional reason.
+// Read errors other than NotFound are returned, as the empty object returned alongside them would look like a change.
+func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, configMapGetter corev1client.ConfigMapsGetter, secretGetter corev1client.SecretsGetter, revision int32) (bool, bool, string, error) {
 	configChanges := []string{}
 	for _, cm := range c.configMaps {
 		requiredData := map[string]string{}
 		existingData := map[string]string{}
 
-		required, err := c.configMapGetter.ConfigMaps(c.targetNamespace).Get(ctx, cm.Name, metav1.GetOptions{})
+		required, err := configMapGetter.ConfigMaps(c.targetNamespace).Get(ctx, cm.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) && !cm.Optional {
-			return false, true, err.Error()
+			return false, true, err.Error(), nil
 		}
-		existing, err := c.configMapGetter.ConfigMaps(c.targetNamespace).Get(ctx, nameFor(cm.Name, revision), metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", err
+		}
+		existing, err := configMapGetter.ConfigMaps(c.targetNamespace).Get(ctx, nameFor(cm.Name, revision), metav1.GetOptions{})
 		if apierrors.IsNotFound(err) && !cm.Optional {
-			return false, false, err.Error()
+			return false, false, err.Error(), nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", err
 		}
 		if required != nil {
 			requiredData = required.Data
@@ -198,13 +217,19 @@ func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, revisio
 		requiredData := map[string][]byte{}
 		existingData := map[string][]byte{}
 
-		required, err := c.secretGetter.Secrets(c.targetNamespace).Get(ctx, s.Name, metav1.GetOptions{})
+		required, err := secretGetter.Secrets(c.targetNamespace).Get(ctx, s.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) && !s.Optional {
-			return false, true, err.Error()
+			return false, true, err.Error(), nil
 		}
-		existing, err := c.secretGetter.Secrets(c.targetNamespace).Get(ctx, nameFor(s.Name, revision), metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", err
+		}
+		existing, err := secretGetter.Secrets(c.targetNamespace).Get(ctx, nameFor(s.Name, revision), metav1.GetOptions{})
 		if apierrors.IsNotFound(err) && !s.Optional {
-			return false, false, err.Error()
+			return false, false, err.Error(), nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", err
 		}
 		if required != nil {
 			requiredData = required.Data
@@ -231,10 +256,10 @@ func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, revisio
 	}
 
 	if len(secretChanges) > 0 || len(configChanges) > 0 {
-		return false, false, strings.Join(append(secretChanges, configChanges...), ",")
+		return false, false, strings.Join(append(secretChanges, configChanges...), ","), nil
 	}
 
-	return true, false, ""
+	return true, false, "", nil
 }
 
 // returns true if we created a revision
@@ -256,11 +281,11 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 			"reason":   reason,
 		},
 	}
-	createdStatus, err := c.configMapGetter.ConfigMaps(desiredStatusConfigMap.Namespace).Create(ctx, desiredStatusConfigMap, metav1.CreateOptions{})
+	createdStatus, err := c.liveConfigMapGetter.ConfigMaps(desiredStatusConfigMap.Namespace).Create(ctx, desiredStatusConfigMap, metav1.CreateOptions{})
 	switch {
 	case apierrors.IsAlreadyExists(err):
 		// take a live GET here to get current status to check the annotation
-		createdStatus, err = c.configMapGetter.ConfigMaps(desiredStatusConfigMap.Namespace).Get(ctx, desiredStatusConfigMap.Name, metav1.GetOptions{})
+		createdStatus, err = c.liveConfigMapGetter.ConfigMaps(desiredStatusConfigMap.Namespace).Get(ctx, desiredStatusConfigMap.Name, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
@@ -284,7 +309,7 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 	for _, cm := range c.configMaps {
 		obj, _, err := resourceapply.SyncConfigMapWithLabels(
 			ctx,
-			c.configMapGetter,
+			c.liveConfigMapGetter,
 			recorder,
 			c.targetNamespace,
 			cm.Name,
@@ -303,7 +328,7 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 	for _, s := range c.secrets {
 		obj, _, err := resourceapply.SyncSecretWithLabels(
 			ctx,
-			c.secretGetter,
+			c.liveSecretGetter,
 			recorder,
 			c.targetNamespace,
 			s.Name,
@@ -343,18 +368,16 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 	}
 	createdStatus.Annotations["operator.openshift.io/revision-ready"] = "true"
 	createdStatus.Labels["operator.openshift.io/controller-instance-name"] = c.controllerInstanceName
-	if _, err := c.configMapGetter.ConfigMaps(createdStatus.Namespace).Update(ctx, createdStatus, metav1.UpdateOptions{}); err != nil {
+	if _, err := c.liveConfigMapGetter.ConfigMaps(createdStatus.Namespace).Update(ctx, createdStatus, metav1.UpdateOptions{}); err != nil {
 		return false, err
 	}
 
 	return true, nil
 }
 
-// getLatestAvailableRevision returns the latest known revision to the operator
-// This is determined by checking revision status configmaps.
-func (c RevisionController) getLatestAvailableRevision(ctx context.Context) (int32, error) {
-	// this appears to use a cached getter.  I conceded that past-David should have explicitly used Listers
-	configMaps, err := c.configMapGetter.ConfigMaps(c.targetNamespace).List(ctx, metav1.ListOptions{})
+// getLatestAvailableRevision returns the highest revision whose revision-status configmap is marked as ready, or 0 if there is none.
+func (c RevisionController) getLatestAvailableRevision(ctx context.Context, configMapGetter corev1client.ConfigMapsGetter) (int32, error) {
+	configMaps, err := configMapGetter.ConfigMaps(c.targetNamespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return 0, err
 	}
@@ -383,20 +406,45 @@ func (c RevisionController) getLatestAvailableRevision(ctx context.Context) (int
 }
 
 func (c RevisionController) sync(ctx context.Context, syncCtx factory.SyncContext) error {
-	operatorSpec, operatorStatus, _, err := c.operatorClient.GetOperatorState()
+	// Cached state: only detects whether there might be work to do, nothing is decided or written here.
+	// The caches can lag behind our own writes, e.g. not show a revision we just created. If they report
+	// nothing to do while being behind, the informer event delivering the change triggers another sync.
+	_, cachedOperatorStatus, _, err := c.operatorClient.GetOperatorState()
 	if err != nil {
 		return err
 	}
+	cachedLatestReadyRevision, err := c.getLatestAvailableRevision(ctx, c.cachedConfigMapGetter)
+	if err != nil {
+		return err
+	}
+	cachedIsLatestRevisionCurrent, _, _, err := c.isLatestRevisionCurrent(ctx, c.cachedConfigMapGetter, c.cachedSecretGetter, cachedOperatorStatus.LatestAvailableRevision)
+	if err != nil {
+		return err
+	}
+	if cachedIsLatestRevisionCurrent && cachedLatestReadyRevision == cachedOperatorStatus.LatestAvailableRevision {
+		return nil
+	}
 
+	// Live state: every decision that leads to a write is based on a quorum read of the operator and live reads of
+	// the configmaps and secrets.
+	operatorSpec, operatorStatus, _, err := c.operatorClient.GetOperatorStateWithQuorum(ctx)
+	if err != nil {
+		return err
+	}
 	if !management.IsOperatorManaged(operatorSpec.ManagementState) {
 		return nil
 	}
 
+	return c.reconcile(ctx, syncCtx, operatorStatus)
+}
+
+// reconcile must only be called with an operator status read with quorum, as it bases writes on it, see sync.
+func (c RevisionController) reconcile(ctx context.Context, syncCtx factory.SyncContext, operatorStatus *operatorv1.OperatorStatus) error {
 	// If the operator status's latest available revision is not the same as the observed latest revision, update the operator.
 	// This needs to be done even if the revision precondition is not met because it ensures our operator status is
 	// correct for all consumers.
 	// This ensures the operator status accurately reflects the latest revision.
-	latestObservedRevision, err := c.getLatestAvailableRevision(ctx)
+	latestObservedRevision, err := c.getLatestAvailableRevision(ctx, c.liveConfigMapGetter)
 	if err != nil {
 		return err
 	}
@@ -413,8 +461,8 @@ func (c RevisionController) sync(ctx context.Context, syncCtx factory.SyncContex
 	}
 	if latestObservedRevision < operatorStatus.LatestAvailableRevision {
 		// The operator status advertises a revision that is newer than the highest ready revision-status configmap.
-		// This can happen transiently when our configmap view lags behind, or permanently when the backing storage
-		// was rolled back (e.g. after an etcd restore) and the write marking the revision as ready was lost.
+		// As both are read live, this happens when the backing storage was rolled back (e.g. after an etcd restore)
+		// and the write marking the revision as ready was lost.
 		// LatestAvailableRevision must only increase (enforced by API validation), so attempting to lower it would
 		// fail on every sync and block any further revisions from being created.
 		// Instead, continue with the advertised revision: if its content no longer matches the current inputs,

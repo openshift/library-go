@@ -266,6 +266,8 @@ func (b *staticPodOperatorControllerBuilder) ToControllers() (manager.Controller
 			b.staticPodOperatorClient,
 			configMapClient,
 			secretClient,
+			b.kubeClient.CoreV1(),
+			b.kubeClient.CoreV1(),
 			eventRecorder,
 			b.revisionControllerPrecondition,
 			b.revisionControllerReadinessCheck,
