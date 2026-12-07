@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
@@ -540,6 +541,8 @@ func TestRevisionController(t *testing.T) {
 				tc.staticPodOperatorClient,
 				kubeClient.CoreV1(),
 				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
 				eventRecorder,
 				nil,
 				nil,
@@ -618,6 +621,8 @@ func TestRevisionControllerRevisionCreatedFailedStatusUpdate(t *testing.T) {
 		testSecrets,
 		informers.NewSharedInformerFactoryWithOptions(kubeClient, 1*time.Minute, informers.WithNamespace(targetNamespace)),
 		staticPodOperatorClient,
+		kubeClient.CoreV1(),
+		kubeClient.CoreV1(),
 		kubeClient.CoreV1(),
 		kubeClient.CoreV1(),
 		eventRecorder,
@@ -817,6 +822,8 @@ func TestSyncWithRevisionPrecondition(t *testing.T) {
 				tc.staticPodOperatorClient,
 				kubeClient.CoreV1(),
 				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
 				eventRecorder,
 				tc.revisionPrecondition,
 				nil,
@@ -930,6 +937,8 @@ func TestSyncWithRevisionReadinessCheck(t *testing.T) {
 				staticPodOperatorClient,
 				kubeClient.CoreV1(),
 				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
 				eventRecorder,
 				nil,
 				tc.revisionReadinessCheck,
@@ -1030,6 +1039,8 @@ func TestSyncAdvertisedRevisionNewerThanLatestReady(t *testing.T) {
 				operatorClient,
 				kubeClient.CoreV1(),
 				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
 				eventRecorder,
 				nil,
 				nil,
@@ -1066,6 +1077,214 @@ func TestSyncAdvertisedRevisionNewerThanLatestReady(t *testing.T) {
 			config8, err := kubeClient.CoreV1().ConfigMaps(targetNamespace).Get(context.TODO(), "test-config-8", metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, map[string]string{"key": "new"}, config8.Data)
+		})
+	}
+}
+
+// TestSyncDoesNotDecideOnStaleCache covers an informer cache that lags behind the API server, e.g. right after the
+// controller created a revision. The cache must only be used to detect that there might be work to do, decisions
+// must be made from live reads. Acting on the stale view used to create a new revision on top of a revision that
+// just wasn't observed yet, over and over again, restarting the rollout on every node.
+func TestSyncDoesNotDecideOnStaleCache(t *testing.T) {
+	configMap := func(name, value string) *v1.ConfigMap {
+		return &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: targetNamespace}, Data: map[string]string{"key": value}}
+	}
+	readyStatus := func(revision string) *v1.ConfigMap {
+		return &v1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "revision-status-" + revision,
+				Namespace:   targetNamespace,
+				Annotations: map[string]string{"operator.openshift.io/revision-ready": "true"},
+			},
+			Data: map[string]string{"revision": revision},
+		}
+	}
+
+	tests := []struct {
+		name                            string
+		latestAvailableRevision         int32
+		liveObjects                     []runtime.Object
+		cachedObjects                   []runtime.Object
+		expectedLatestAvailableRevision int32
+		expectedRevisionContent         map[int32]string
+		unexpectedRevisions             []int32
+	}{
+		{
+			name:                    "cache has not observed the latest revision yet, no new revision is created",
+			latestAvailableRevision: 2,
+			liveObjects: []runtime.Object{
+				configMap("test-config", "v2"),
+				configMap("test-config-1", "v1"), readyStatus("1"),
+				configMap("test-config-2", "v2"), readyStatus("2"),
+			},
+			cachedObjects: []runtime.Object{
+				configMap("test-config", "v2"),
+				configMap("test-config-1", "v1"), readyStatus("1"),
+			},
+			expectedLatestAvailableRevision: 2,
+			unexpectedRevisions:             []int32{3},
+		},
+		{
+			name:                    "cache has an outdated input, the new revision is created from the live input",
+			latestAvailableRevision: 1,
+			liveObjects: []runtime.Object{
+				configMap("test-config", "v3"),
+				configMap("test-config-1", "v1"), readyStatus("1"),
+			},
+			cachedObjects: []runtime.Object{
+				configMap("test-config", "v2"),
+				configMap("test-config-1", "v1"), readyStatus("1"),
+			},
+			expectedLatestAvailableRevision: 2,
+			expectedRevisionContent:         map[int32]string{2: "v3"},
+			unexpectedRevisions:             []int32{3},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			operatorClient := v1helpers.NewFakeStaticPodOperatorClient(
+				&operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}},
+				&operatorv1.StaticPodOperatorStatus{OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: tc.latestAvailableRevision}},
+				nil,
+				nil,
+			)
+			kubeClient := fake.NewSimpleClientset(tc.liveObjects...)
+			eventRecorder := events.NewRecorder(kubeClient.CoreV1().Events("test"), "test-operator", &v1.ObjectReference{}, clocktesting.NewFakePassiveClock(time.Now()))
+
+			// the informers are never started, their content is the stale view of the cluster
+			kubeInformers := v1helpers.NewKubeInformersForNamespaces(kubeClient, targetNamespace)
+			configMapIndexer := kubeInformers.InformersFor(targetNamespace).Core().V1().ConfigMaps().Informer().GetIndexer()
+			for _, obj := range tc.cachedObjects {
+				require.NoError(t, configMapIndexer.Add(obj))
+			}
+			kubeInformers.InformersFor(targetNamespace).Core().V1().Secrets().Informer()
+
+			c := NewRevisionController(
+				"testing",
+				targetNamespace,
+				[]RevisionResource{{Name: "test-config"}},
+				nil,
+				kubeInformers.InformersFor(targetNamespace),
+				operatorClient,
+				v1helpers.CachedConfigMapGetter(kubeClient.CoreV1(), kubeInformers),
+				v1helpers.CachedSecretGetter(kubeClient.CoreV1(), kubeInformers),
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				eventRecorder,
+				nil,
+				nil,
+			)
+
+			// the cache stays stale across several syncs
+			for i := 0; i < 3; i++ {
+				require.NoError(t, c.Sync(context.TODO(), factory.NewSyncContext("RevisionController", eventRecorder)), "sync %d", i)
+			}
+
+			_, status, _, err := operatorClient.GetStaticPodOperatorState()
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedLatestAvailableRevision, status.LatestAvailableRevision)
+
+			for revision, value := range tc.expectedRevisionContent {
+				cm, err := kubeClient.CoreV1().ConfigMaps(targetNamespace).Get(context.TODO(), fmt.Sprintf("test-config-%d", revision), metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, map[string]string{"key": value}, cm.Data, "revision %d must be created from the live input", revision)
+			}
+			for _, revision := range tc.unexpectedRevisions {
+				_, err := kubeClient.CoreV1().ConfigMaps(targetNamespace).Get(context.TODO(), fmt.Sprintf("revision-status-%d", revision), metav1.GetOptions{})
+				require.True(t, apierrors.IsNotFound(err), "revision %d must not be created, got err=%v", revision, err)
+			}
+
+			emittedEvents, err := kubeClient.CoreV1().Events("test").List(context.TODO(), metav1.ListOptions{})
+			require.NoError(t, err)
+			for _, e := range emittedEvents.Items {
+				require.NotEqual(t, "LatestAvailableRevisionNotReady", e.Reason, "a stale cache must not be reported as a rolled back revision: %s", e.Message)
+			}
+		})
+	}
+}
+
+// TestSyncDoesNotCreateRevisionOnReadError covers live reads failing with an error other than NotFound. The typed
+// clients return an empty object alongside the error, which must not be mistaken for empty data and roll out a
+// revision without an actual change.
+func TestSyncDoesNotCreateRevisionOnReadError(t *testing.T) {
+	configMap := func(name, value string) *v1.ConfigMap {
+		return &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: targetNamespace}, Data: map[string]string{"key": value}}
+	}
+	secret := func(name, value string) *v1.Secret {
+		return &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: targetNamespace}, Data: map[string][]byte{"key": []byte(value)}}
+	}
+	readyStatus := &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "revision-status-1",
+			Namespace:   targetNamespace,
+			Annotations: map[string]string{"operator.openshift.io/revision-ready": "true"},
+		},
+		Data: map[string]string{"revision": "1"},
+	}
+
+	for _, tc := range []struct {
+		resource, name string
+	}{
+		{resource: "configmaps", name: "test-config"},
+		{resource: "configmaps", name: "test-config-1"},
+		{resource: "secrets", name: "test-secret"},
+		{resource: "secrets", name: "test-secret-1"},
+	} {
+		t.Run(fmt.Sprintf("get %s/%s fails", tc.resource, tc.name), func(t *testing.T) {
+			operatorClient := v1helpers.NewFakeStaticPodOperatorClient(
+				&operatorv1.StaticPodOperatorSpec{OperatorSpec: operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}},
+				&operatorv1.StaticPodOperatorStatus{OperatorStatus: operatorv1.OperatorStatus{LatestAvailableRevision: 1}},
+				nil,
+				nil,
+			)
+			// the live state matches revision 1, only the failing read could make it look changed
+			kubeClient := fake.NewSimpleClientset(
+				configMap("test-config", "v1"), configMap("test-config-1", "v1"),
+				secret("test-secret", "v1"), secret("test-secret-1", "v1"),
+				readyStatus,
+			)
+			kubeClient.PrependReactor("get", tc.resource, func(action clienttesting.Action) (bool, runtime.Object, error) {
+				if action.(clienttesting.GetAction).GetName() == tc.name {
+					return true, nil, apierrors.NewServiceUnavailable("etcd leader changed")
+				}
+				return false, nil, nil
+			})
+			eventRecorder := events.NewRecorder(kubeClient.CoreV1().Events("test"), "test-operator", &v1.ObjectReference{}, clocktesting.NewFakePassiveClock(time.Now()))
+
+			// the cache reports a changed input, so the live path is taken
+			kubeInformers := v1helpers.NewKubeInformersForNamespaces(kubeClient, targetNamespace)
+			for _, obj := range []runtime.Object{configMap("test-config", "v2"), configMap("test-config-1", "v1"), readyStatus} {
+				require.NoError(t, kubeInformers.InformersFor(targetNamespace).Core().V1().ConfigMaps().Informer().GetIndexer().Add(obj))
+			}
+			for _, obj := range []runtime.Object{secret("test-secret", "v1"), secret("test-secret-1", "v1")} {
+				require.NoError(t, kubeInformers.InformersFor(targetNamespace).Core().V1().Secrets().Informer().GetIndexer().Add(obj))
+			}
+
+			c := NewRevisionController(
+				"testing",
+				targetNamespace,
+				[]RevisionResource{{Name: "test-config"}},
+				[]RevisionResource{{Name: "test-secret"}},
+				kubeInformers.InformersFor(targetNamespace),
+				operatorClient,
+				v1helpers.CachedConfigMapGetter(kubeClient.CoreV1(), kubeInformers),
+				v1helpers.CachedSecretGetter(kubeClient.CoreV1(), kubeInformers),
+				kubeClient.CoreV1(),
+				kubeClient.CoreV1(),
+				eventRecorder,
+				nil,
+				nil,
+			)
+
+			syncErr := c.Sync(context.TODO(), factory.NewSyncContext("RevisionController", eventRecorder))
+			require.True(t, apierrors.IsServiceUnavailable(syncErr), "expected the read error to be returned, got %v", syncErr)
+
+			_, status, _, err := operatorClient.GetStaticPodOperatorState()
+			require.NoError(t, err)
+			require.Equal(t, int32(1), status.LatestAvailableRevision)
+			_, err = kubeClient.CoreV1().ConfigMaps(targetNamespace).Get(context.TODO(), "revision-status-2", metav1.GetOptions{})
+			require.True(t, apierrors.IsNotFound(err), "revision 2 must not be created, got err=%v", err)
 		})
 	}
 }
