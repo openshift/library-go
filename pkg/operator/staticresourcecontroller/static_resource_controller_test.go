@@ -1,6 +1,9 @@
 package staticresourcecontroller
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,39 +26,125 @@ import (
 	clocktesting "k8s.io/utils/clock/testing"
 )
 
-func TestSyncUsesCreateDecisionForDefaultDeletion(t *testing.T) {
-	ctx := t.Context()
-	const manifest = `apiVersion: v1
+func TestSyncConditionalResources(t *testing.T) {
+	type decision struct {
+		value bool
+		err   error
+	}
+	yes, no := &decision{value: true}, &decision{}
+	observeErr := errors.New("cannot observe operand readiness")
+	notFound := apierrors.NewNotFound(corev1.Resource("configmaps"), "required-config")
+	tests := []struct {
+		name           string
+		create, delete *decision
+		wantCalls      string
+		wantAction     string
+		wantError      string
+		wantCause      error
+	}{
+		{name: "both nil", wantAction: "apply"},
+		{name: "default delete with create true", create: yes, wantCalls: "create", wantAction: "apply"},
+		{name: "default delete with create false", create: no, wantCalls: "create", wantAction: "delete"},
+		{name: "apply", create: yes, delete: no, wantCalls: "create delete", wantAction: "apply"},
+		{name: "delete", create: no, delete: yes, wantCalls: "create delete", wantAction: "delete"},
+		{name: "leave untouched", create: no, delete: no, wantCalls: "create delete"},
+		{name: "conflict", create: yes, delete: yes, wantCalls: "create delete", wantError: "cannot create and delete"},
+		{name: "default create conflicts with delete", delete: yes, wantCalls: "delete", wantError: "cannot create and delete"},
+		{
+			name: "create error skips delete", create: &decision{true, observeErr}, delete: yes,
+			wantCalls: "create", wantError: "shouldCreateFn", wantCause: observeErr,
+		},
+		{
+			name: "delete error skips apply", create: yes, delete: &decision{false, observeErr},
+			wantCalls: "create delete", wantError: "shouldDeleteFn", wantCause: observeErr,
+		},
+		{
+			name: "callback NotFound still degrades with WithIgnoreNotFoundOnCreate", create: &decision{false, notFound},
+			wantCalls: "create", wantError: "shouldCreateFn", wantCause: notFound,
+		},
+	}
+
+	assets := func(name string) ([]byte, error) {
+		return fmt.Appendf(nil, `apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: conditional
+  name: %s
   namespace: test
-`
-	kubeClient := fake.NewSimpleClientset(&corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{Name: "conditional", Namespace: "test"},
-	})
-	operatorClient := v1helpers.NewFakeOperatorClient(
-		&operatorv1.OperatorSpec{ManagementState: operatorv1.Managed},
-		&operatorv1.OperatorStatus{},
-		nil,
-	)
-	recorder := eventstesting.NewTestingEventRecorder(t)
-	assets := func(string) ([]byte, error) { return []byte(manifest), nil }
-	createCalls := 0
-	controller := NewStaticResourceController("test", assets, nil, resourceapply.NewKubeClientHolder(kubeClient), operatorClient, recorder).
-		WithConditionalResources(assets, []string{"serviceaccount.yaml"}, func() bool {
-			createCalls++
-			return createCalls > 1
-		}, nil)
-	require.Zero(t, createCalls, "registration should defer callback evaluation")
+  labels:
+    managed: "true"
+`, name), nil
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			callback := func(name string, result *decision) resourceapply.ConditionalFunction {
+				if result == nil {
+					return nil
+				}
+				return func() (bool, error) {
+					calls = append(calls, name)
+					return result.value, result.err
+				}
+			}
 
-	syncContext := factory.NewSyncContext("test", recorder)
-	defer syncContext.Queue().ShutDown()
-	require.NoError(t, controller.Sync(ctx, syncContext))
-	assert.Equal(t, 1, createCalls)
+			kubeClient := fake.NewSimpleClientset(&corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "conditional", Namespace: "test"},
+			})
+			operatorClient := v1helpers.NewFakeOperatorClient(
+				&operatorv1.OperatorSpec{ManagementState: operatorv1.Managed},
+				&operatorv1.OperatorStatus{},
+				nil,
+			)
+			recorder := eventstesting.NewTestingEventRecorder(t)
+			controller := NewStaticResourceController("test", assets, nil, resourceapply.NewKubeClientHolder(kubeClient), operatorClient, recorder).
+				WithIgnoreNotFoundOnCreate().
+				WithConditionalResources(assets, []string{"conditional"}, callback("create", tc.create), callback("delete", tc.delete)).
+				WithConditionalResources(assets, []string{"unrelated"}, nil, nil)
+			require.Empty(t, calls, "registration should defer callback evaluation")
 
-	_, err := kubeClient.CoreV1().ServiceAccounts("test").Get(ctx, "conditional", metav1.GetOptions{})
-	assert.True(t, apierrors.IsNotFound(err), "expected the service account to be deleted, got %v", err)
+			ctx := t.Context()
+			syncContext := factory.NewSyncContext("test", recorder)
+			defer syncContext.Queue().ShutDown()
+			syncErr := controller.Sync(ctx, syncContext)
+			assert.Equal(t, tc.wantCalls, strings.Join(calls, " "))
+
+			accounts := kubeClient.CoreV1().ServiceAccounts("test")
+			account, err := accounts.Get(ctx, "conditional", metav1.GetOptions{})
+			switch tc.wantAction {
+			case "delete":
+				assert.True(t, apierrors.IsNotFound(err), "expected deletion, got %v", err)
+			case "apply":
+				require.NoError(t, err)
+				assert.Equal(t, "true", account.Labels["managed"])
+			case "":
+				require.NoError(t, err)
+				assert.Empty(t, account.Labels)
+			default:
+				t.Fatalf("unknown wantAction %q", tc.wantAction)
+			}
+			_, err = accounts.Get(ctx, "unrelated", metav1.GetOptions{})
+			require.NoError(t, err, "the next group should always be applied")
+
+			_, status, _, err := operatorClient.GetOperatorState()
+			require.NoError(t, err)
+			condition := v1helpers.FindOperatorCondition(status.Conditions, "testDegraded")
+			require.NotNil(t, condition)
+			if tc.wantError == "" {
+				require.NoError(t, syncErr)
+				assert.Equal(t, operatorv1.ConditionFalse, condition.Status)
+				assert.Equal(t, "AsExpected", condition.Reason)
+				return
+			}
+			require.ErrorContains(t, syncErr, tc.wantError)
+			if tc.wantCause != nil {
+				assert.ErrorIs(t, syncErr, tc.wantCause)
+			}
+			assert.Equal(t, operatorv1.ConditionTrue, condition.Status)
+			assert.Equal(t, "SyncError", condition.Reason)
+			assert.Contains(t, condition.Message, syncErr.Error())
+			assert.Contains(t, condition.Message, "conditional")
+		})
+	}
 }
 
 func TestRelatedObjects(t *testing.T) {

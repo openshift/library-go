@@ -128,7 +128,9 @@ func NewStaticResourceController(
 // Such error is returned by the API server when the controller tries to apply a CR for CRD
 // that has not yet been created.
 // This is useful when creating CRs for other operators that were not started yet (such as ServiceMonitors).
-// NotFound errors are reported in <name>Degraded condition, but with Degraded=false.
+// If every error is a NotFound from applying a manifest, <name>Degraded is false.
+// The condition still lists the errors in its message and retains the SyncError reason.
+// A NotFound error from a conditional callback still sets <name>Degraded to true.
 func (c *StaticResourceController) WithIgnoreNotFoundOnCreate() *StaticResourceController {
 	c.ignoreNotFoundOnCreate = true
 	return c
@@ -149,9 +151,10 @@ func (c *StaticResourceController) WithPrecondition(precondition StaticResources
 }
 
 // WithConditionalResources adds a set of manifests to apply or delete based on
-// decisions evaluated once per reconciliation. A nil shouldCreateFnArg defaults
-// the create decision to true. A nil shouldDeleteFnArg uses the inverse of the
-// create decision from the same reconciliation.
+// decisions evaluated at most once per reconciliation. A nil shouldCreateFnArg
+// defaults the create decision to true. A nil shouldDeleteFnArg uses the
+// inverse of the successful create decision from the same reconciliation.
+// If either callback returns an error, reconciliation reports it and skips the set.
 // If both decisions are true, reconciliation reports an error for the set.
 // If both are false, the set is left untouched.
 func (c *StaticResourceController) WithConditionalResources(manifests resourceapply.AssetFunc, files []string, shouldCreateFnArg, shouldDeleteFnArg resourceapply.ConditionalFunction) *StaticResourceController {
@@ -301,14 +304,23 @@ func (c *StaticResourceController) Sync(ctx context.Context, syncContext factory
 	errors := []error{}
 	var notFoundErrorsCount int
 	for _, conditionalManifest := range c.manifests {
+		var err error
 		shouldCreate := true
 		if conditionalManifest.shouldCreateFn != nil {
-			shouldCreate = conditionalManifest.shouldCreateFn()
+			shouldCreate, err = conditionalManifest.shouldCreateFn()
+			if err != nil {
+				errors = append(errors, fmt.Errorf("evaluating shouldCreateFn for manifests %q: %w", conditionalManifest.files, err))
+				continue
+			}
 		}
 
 		shouldDelete := !shouldCreate
 		if conditionalManifest.shouldDeleteFn != nil {
-			shouldDelete = conditionalManifest.shouldDeleteFn()
+			shouldDelete, err = conditionalManifest.shouldDeleteFn()
+			if err != nil {
+				errors = append(errors, fmt.Errorf("evaluating shouldDeleteFn for manifests %q: %w", conditionalManifest.files, err))
+				continue
+			}
 		}
 
 		var directResourceResults []resourceapply.ApplyResult
