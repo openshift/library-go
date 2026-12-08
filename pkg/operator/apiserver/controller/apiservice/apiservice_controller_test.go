@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
+	discoveryv1listers "k8s.io/client-go/listers/discovery/v1"
 	kubetesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
@@ -461,7 +463,7 @@ func TestPreconditionsForEnabledAPIServices(t *testing.T) {
 		name                       string
 		existingBootstrapConfigMap *corev1.ConfigMap
 		existingAPIServices        []*apiregistrationv1.APIService
-		existingEndpoints          []*corev1.Endpoints
+		existingEndpointSlices     []*discoveryv1.EndpointSlice
 
 		expectedStatus bool
 	}{
@@ -488,23 +490,33 @@ func TestPreconditionsForEnabledAPIServices(t *testing.T) {
 			expectedStatus:             true,
 		},
 		{
-			name:                       "UnreadyAPIServices, CompleteBootstrapConfigMap",
+			name:                       "UnreadyAPIServices, CompleteBootstrapConfigMap, NoEndpointSlices",
 			existingBootstrapConfigMap: bootstrapComplete,
 			existingAPIServices: []*apiregistrationv1.APIService{
 				newAPIService("build.openshift.io", "v1"),
 			},
-			existingEndpoints: []*corev1.Endpoints{
-				func() *corev1.Endpoints {
-					s := newAPIService("build.openshift.io", "v1")
-					e := &corev1.Endpoints{
-						ObjectMeta: metav1.ObjectMeta{
-							Name:      s.Spec.Service.Name,
-							Namespace: s.Spec.Service.Namespace,
-						},
-					}
-					return e
-				}(),
+			// No EndpointSlices exist for the service yet: not ready.
+		},
+		{
+			name:                       "UnreadyAPIServices, CompleteBootstrapConfigMap, EndpointSliceWithNoReadyAddresses",
+			existingBootstrapConfigMap: bootstrapComplete,
+			existingAPIServices: []*apiregistrationv1.APIService{
+				newAPIService("build.openshift.io", "v1"),
 			},
+			existingEndpointSlices: []*discoveryv1.EndpointSlice{
+				newEndpointSlice(newAPIService("build.openshift.io", "v1"), nil, false),
+			},
+		},
+		{
+			name:                       "ReadyAPIServices, CompleteBootstrapConfigMap",
+			existingBootstrapConfigMap: bootstrapComplete,
+			existingAPIServices: []*apiregistrationv1.APIService{
+				newAPIService("build.openshift.io", "v1"),
+			},
+			existingEndpointSlices: []*discoveryv1.EndpointSlice{
+				newEndpointSlice(newAPIService("build.openshift.io", "v1"), []string{"10.0.0.1"}, true),
+			},
+			expectedStatus: true,
 		},
 	}
 
@@ -517,15 +529,15 @@ func TestPreconditionsForEnabledAPIServices(t *testing.T) {
 				}
 			}
 			configMapLister := corev1listers.NewConfigMapLister(configMapIndexer)
-			endpointIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-			for _, endpoint := range scenario.existingEndpoints {
-				if err := endpointIndexer.Add(endpoint); err != nil {
+			endpointSliceIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			for _, endpointSlice := range scenario.existingEndpointSlices {
+				if err := endpointSliceIndexer.Add(endpointSlice); err != nil {
 					t.Fatal(err)
 				}
 			}
-			endpointLister := corev1listers.NewEndpointsLister(endpointIndexer)
+			endpointSliceLister := discoveryv1listers.NewEndpointSliceLister(endpointSliceIndexer)
 
-			target := preconditionsForEnabledAPIServices(endpointLister, configMapLister)
+			target := preconditionsForEnabledAPIServices(endpointSliceLister, configMapLister)
 
 			actualStatus, actualError := target(scenario.existingAPIServices)
 			if actualStatus != scenario.expectedStatus {
@@ -536,6 +548,30 @@ func TestPreconditionsForEnabledAPIServices(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newEndpointSlice builds an EndpointSlice for the service referenced by the given
+// APIService, carrying the kubernetes.io/service-name label used for discovery. When
+// addresses is empty the slice has no endpoints; otherwise it has a single endpoint
+// with the provided addresses and ready condition.
+func newEndpointSlice(apiService *apiregistrationv1.APIService, addresses []string, ready bool) *discoveryv1.EndpointSlice {
+	slice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      apiService.Spec.Service.Name + "-abc",
+			Namespace: apiService.Spec.Service.Namespace,
+			Labels:    map[string]string{discoveryv1.LabelServiceName: apiService.Spec.Service.Name},
+		},
+	}
+	if len(addresses) > 0 {
+		readyCopy := ready
+		slice.Endpoints = []discoveryv1.Endpoint{
+			{
+				Addresses:  addresses,
+				Conditions: discoveryv1.EndpointConditions{Ready: &readyCopy},
+			},
+		}
+	}
+	return slice
 }
 
 func newAPIService(group, version string) *apiregistrationv1.APIService {
