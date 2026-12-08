@@ -50,8 +50,28 @@ func KeyPairGeneratorFromAPI(apiKey configv1alpha1.PKIKeyConfig) (crypto.KeyPair
 			return nil, err
 		}
 		return crypto.NewECDSAKeyPairGenerator(curve)
+	case configv1alpha1.PKIKeyAlgorithmMLDSA:
+		ps, err := mldsaParameterSetFromAPI(apiKey.MLDSA.ParameterSet)
+		if err != nil {
+			return nil, err
+		}
+		return crypto.NewMLDSAKeyPairGenerator(ps)
 	default:
 		return nil, fmt.Errorf("unknown key algorithm: %q", apiKey.Algorithm)
+	}
+}
+
+// mldsaParameterSetFromAPI converts an API ML-DSA parameter set to the crypto package's MLDSAParameterSet.
+func mldsaParameterSetFromAPI(ps configv1alpha1.PKIMLDSAParameterSet) (crypto.MLDSAParameterSet, error) {
+	switch ps {
+	case configv1alpha1.PKIMLDSAParameterSet44:
+		return crypto.MLDSA44, nil
+	case configv1alpha1.PKIMLDSAParameterSet65:
+		return crypto.MLDSA65, nil
+	case configv1alpha1.PKIMLDSAParameterSet87:
+		return crypto.MLDSA87, nil
+	default:
+		return "", fmt.Errorf("unknown ML-DSA parameter set: %q", ps)
 	}
 }
 
