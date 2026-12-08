@@ -74,6 +74,13 @@ var ignoredTLSConstants = sets.New[string](
 	"ECDSAWithP384AndSHA384",
 	"ECDSAWithP521AndSHA512",
 	"Ed25519",
+	// ML-DSA signature schemes, added in Go 1.27
+	"MLDSA44",
+	"MLDSA65",
+	"MLDSA87",
+	// Pure ML-KEM-1024 key exchange, added in Go 1.27. Not yet an OpenShift
+	// TLSGroup; mapping it needs an API change and a go1.27 build tag here.
+	"MLKEM1024",
 	// QUIC events and encryption levels
 	"QUICEncryptionLevelInitial",
 	"QUICEncryptionLevelEarly",

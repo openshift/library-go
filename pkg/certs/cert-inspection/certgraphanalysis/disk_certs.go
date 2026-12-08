@@ -2,6 +2,7 @@ package certgraphanalysis
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/x509"
@@ -109,6 +110,28 @@ func parseBlockAsTLSArtifact(path string, bytes []byte) (*certgraphapi.CertKeyPa
 		}
 		fmt.Fprintf(os.Stdout, "Found ECDSA private key in %s \n", path)
 		return parseBlockAsECDSAPrivateKey(key, path), rest, nil
+	case "PRIVATE KEY":
+		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, rest, err
+		}
+		switch key := key.(type) {
+		case *rsa.PrivateKey:
+			fmt.Fprintf(os.Stdout, "Found RSA private key in %s \n", path)
+			return parseBlockAsRSAPrivateKey(key, path), rest, nil
+		case *ecdsa.PrivateKey:
+			fmt.Fprintf(os.Stdout, "Found ECDSA private key in %s \n", path)
+			return parseBlockAsECDSAPrivateKey(key, path), rest, nil
+		case crypto.Signer:
+			detail, err := parseBlockAsPKCS8PrivateKey(key, path)
+			if err != nil {
+				return nil, rest, err
+			}
+			fmt.Fprintf(os.Stdout, "Found %T private key in %s \n", key, path)
+			return detail, rest, nil
+		default:
+			return nil, rest, fmt.Errorf("unsupported PKCS#8 private key type %T", key)
+		}
 	}
 	return nil, rest, fmt.Errorf("unexpected block type: %s", block.Type)
 }
@@ -154,6 +177,32 @@ func parseBlockAsRSAPrivateKey(key *rsa.PrivateKey, path string) *certgraphapi.C
 			},
 		},
 	}
+}
+
+// parseBlockAsPKCS8PrivateKey handles key types without a dedicated
+// identifier, such as ML-DSA. The identifier matches the one toCertKeyPair
+// computes for the corresponding certificate, so the two deduplicate.
+func parseBlockAsPKCS8PrivateKey(key crypto.Signer, path string) (*certgraphapi.CertKeyPair, error) {
+	id, err := pkixPubkeyIdentifier(key.Public())
+	if err != nil {
+		return nil, err
+	}
+	return &certgraphapi.CertKeyPair{
+		Spec: certgraphapi.CertKeyPairSpec{
+			SecretLocations: nil,
+			OnDiskLocations: []certgraphapi.OnDiskCertKeyPairLocation{
+				{
+					Key: certgraphapi.OnDiskLocation{
+						Path: path,
+					},
+				}},
+			CertMetadata: certgraphapi.CertKeyMetadata{
+				CertIdentifier: certgraphapi.CertIdentifier{
+					PubkeyModulus: id,
+				},
+			},
+		},
+	}, nil
 }
 
 func parseBlockAsECDSAPrivateKey(key *ecdsa.PrivateKey, path string) *certgraphapi.CertKeyPair {

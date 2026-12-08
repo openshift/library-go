@@ -1,9 +1,11 @@
 package certgraphanalysis
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"time"
@@ -11,6 +13,16 @@ import (
 	"github.com/openshift/library-go/pkg/certs/cert-inspection/certgraphapi"
 	"k8s.io/apimachinery/pkg/util/duration"
 )
+
+// pkixPubkeyIdentifier identifies public keys that have no modulus or curve
+// point to print, using their DER-encoded SubjectPublicKeyInfo.
+func pkixPubkeyIdentifier(pub crypto.PublicKey) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return "", err
+	}
+	return "pkix:" + hex.EncodeToString(der), nil
+}
 
 func toCertKeyPair(certificate *x509.Certificate) (*certgraphapi.CertKeyPair, error) {
 	ret := &certgraphapi.CertKeyPair{
@@ -122,7 +134,14 @@ func toCertKeyMetadata(certificate *x509.Certificate) certgraphapi.CertKeyMetada
 		ret.PublicKeyBitSize = fmt.Sprintf("%d bit", publicKey.Size()*8)
 		ret.CertIdentifier.PubkeyModulus = publicKey.N.String()
 	default:
-		fmt.Fprintf(os.Stderr, "%T\n", publicKey)
+		// For example ML-DSA. The algorithm name already identifies the
+		// key size, so only the identifier is filled in.
+		id, err := pkixPubkeyIdentifier(publicKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%T: %v\n", publicKey, err)
+			break
+		}
+		ret.CertIdentifier.PubkeyModulus = id
 	}
 
 	signerHumanName := certificate.Issuer.CommonName
