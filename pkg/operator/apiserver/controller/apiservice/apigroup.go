@@ -7,9 +7,12 @@ import (
 	"sync"
 	"time"
 
+	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	corev1listers "k8s.io/client-go/listers/core/v1"
+	discoveryv1listers "k8s.io/client-go/listers/discovery/v1"
 	"k8s.io/client-go/rest"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 
@@ -17,9 +20,9 @@ import (
 	"github.com/openshift/library-go/pkg/operator/events"
 )
 
-func preconditionsForEnabledAPIServices(endpointsListerForTargetNs corev1listers.EndpointsLister, configmapListerForKubeSystemNs corev1listers.ConfigMapLister) func(apiServices []*apiregistrationv1.APIService) (bool, error) {
+func preconditionsForEnabledAPIServices(endpointSliceListerForTargetNs discoveryv1listers.EndpointSliceLister, configmapListerForKubeSystemNs corev1listers.ConfigMapLister) func(apiServices []*apiregistrationv1.APIService) (bool, error) {
 	return func(apiServices []*apiregistrationv1.APIService) (bool, error) {
-		areEndpointsPresent, err := checkEndpointsPresence(endpointsListerForTargetNs, apiServices)
+		areEndpointsPresent, err := checkEndpointSlicesPresence(endpointSliceListerForTargetNs, apiServices)
 		if !areEndpointsPresent || err != nil {
 			return false, err
 		}
@@ -27,7 +30,7 @@ func preconditionsForEnabledAPIServices(endpointsListerForTargetNs corev1listers
 	}
 }
 
-func checkEndpointsPresence(endpointsLister corev1listers.EndpointsLister, apiServices []*apiregistrationv1.APIService) (bool, error) {
+func checkEndpointSlicesPresence(endpointSliceLister discoveryv1listers.EndpointSliceLister, apiServices []*apiregistrationv1.APIService) (bool, error) {
 	type coordinate struct {
 		namespace string
 		name      string
@@ -49,27 +52,40 @@ func checkEndpointsPresence(endpointsLister corev1listers.EndpointsLister, apiSe
 	}
 
 	for _, curr := range coordinates {
-		endpoints, err := endpointsLister.Endpoints(curr.namespace).Get(curr.name)
+		// A Service's EndpointSlices are discovered by listing the slices in the
+		// Service's namespace carrying the kubernetes.io/service-name label. A
+		// Service may be backed by multiple slices (e.g. dual-stack), so all of
+		// them are considered. A missing/not-yet-populated Service yields an empty
+		// list, which is reported as not-ready rather than an error.
+		selector := labels.SelectorFromSet(labels.Set{discoveryv1.LabelServiceName: curr.name})
+		endpointSlices, err := endpointSliceLister.EndpointSlices(curr.namespace).List(selector)
 		if err != nil {
 			return false, err
 		}
-		if len(endpoints.Subsets) == 0 {
-			return false, nil
-		}
 
-		exists := false
-		for _, subset := range endpoints.Subsets {
-			if len(subset.Addresses) > 0 {
-				exists = true
-				break
-			}
-		}
-		if !exists {
+		if !hasReadyAddress(endpointSlices) {
 			return false, nil
 		}
 	}
 
 	return true, nil
+}
+
+// hasReadyAddress reports whether any of the given EndpointSlices contains an
+// endpoint that has at least one address and is ready. Following the EndpointSlice
+// convention, a nil Ready condition is treated as ready.
+func hasReadyAddress(endpointSlices []*discoveryv1.EndpointSlice) bool {
+	for _, endpointSlice := range endpointSlices {
+		for _, endpoint := range endpointSlice.Endpoints {
+			if len(endpoint.Addresses) == 0 {
+				continue
+			}
+			if endpoint.Conditions.Ready == nil || *endpoint.Conditions.Ready {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkDiscoveryForByAPIServices(ctx context.Context, recorder events.Recorder, restclient rest.Interface, apiServices []*apiregistrationv1.APIService) []string {
