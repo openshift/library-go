@@ -330,27 +330,27 @@ func TestResolveCertificateConfig_DefaultCertificatePolicy_AllTypes(t *testing.T
 	testCases := []struct {
 		name     string
 		certType CertificateType
-		want     crypto.KeyPairGenerator
+		want     crypto.KeySpec
 	}{
 		{
 			name:     "ca uses ECDSA P-384",
 			certType: CertificateTypeCA,
-			want:     mustECDSA(crypto.P384),
+			want:     ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name:     "server falls back to ECDSA P-256",
 			certType: CertificateTypeServer,
-			want:     mustECDSA(crypto.P256),
+			want:     ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name:     "client falls back to ECDSA P-256",
 			certType: CertificateTypeClient,
-			want:     mustECDSA(crypto.P256),
+			want:     ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name:     "peer picks stronger of server and client",
 			certType: CertificateTypePeer,
-			want:     mustECDSA(crypto.P256),
+			want:     ecdsaKeySpec(crypto.P256),
 		},
 	}
 	for _, tc := range testCases {
@@ -359,8 +359,8 @@ func TestResolveCertificateConfig_DefaultCertificatePolicy_AllTypes(t *testing.T
 			if err != nil {
 				t.Fatalf("ResolveCertificateConfig() error = %v", err)
 			}
-			if got := unwrapSelfCheck(t, cfg.Key); got != tc.want {
-				t.Errorf("Key = %+v, want %+v", got, tc.want)
+			if cfg.Key != tc.want {
+				t.Errorf("Key = %+v, want %+v", cfg.Key, tc.want)
 			}
 		})
 	}

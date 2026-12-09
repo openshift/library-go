@@ -40,11 +40,11 @@ func TestDefaultCertificatePolicy(t *testing.T) {
 	}
 }
 
-func TestKeyPairGeneratorFromAPI(t *testing.T) {
+func TestKeySpecFromAPI(t *testing.T) {
 	testCases := []struct {
 		name    string
 		input   configv1alpha1.PKIKeyConfig
-		want    crypto.KeyPairGenerator
+		want    crypto.KeySpec
 		wantErr bool
 	}{
 		{
@@ -53,7 +53,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmRSA,
 				RSA:       configv1alpha1.PKIRSAKeyConfig{KeySize: 2048},
 			},
-			want: mustRSA(2048),
+			want: rsaKeySpec(2048),
 		},
 		{
 			name: "RSA-3072",
@@ -61,7 +61,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmRSA,
 				RSA:       configv1alpha1.PKIRSAKeyConfig{KeySize: 3072},
 			},
-			want: mustRSA(3072),
+			want: rsaKeySpec(3072),
 		},
 		{
 			name: "RSA-4096",
@@ -69,7 +69,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmRSA,
 				RSA:       configv1alpha1.PKIRSAKeyConfig{KeySize: 4096},
 			},
-			want: mustRSA(4096),
+			want: rsaKeySpec(4096),
 		},
 		{
 			name: "RSA key size unset",
@@ -94,7 +94,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmRSA,
 				RSA:       configv1alpha1.PKIRSAKeyConfig{KeySize: 8192},
 			},
-			want: mustRSA(8192),
+			want: rsaKeySpec(8192),
 		},
 		{
 			name: "RSA key size not a multiple of 1024",
@@ -102,7 +102,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmRSA,
 				RSA:       configv1alpha1.PKIRSAKeyConfig{KeySize: 2050},
 			},
-			want: mustRSA(2050),
+			want: rsaKeySpec(2050),
 		},
 		{
 			name: "ECDSA-P256",
@@ -110,7 +110,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmECDSA,
 				ECDSA:     configv1alpha1.PKIECDSAKeyConfig{Curve: configv1alpha1.PKIECDSACurveP256},
 			},
-			want: mustECDSA(crypto.P256),
+			want: ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "ECDSA-P384",
@@ -118,7 +118,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmECDSA,
 				ECDSA:     configv1alpha1.PKIECDSAKeyConfig{Curve: configv1alpha1.PKIECDSACurveP384},
 			},
-			want: mustECDSA(crypto.P384),
+			want: ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name: "ECDSA-P521",
@@ -126,7 +126,7 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 				Algorithm: configv1alpha1.PKIKeyAlgorithmECDSA,
 				ECDSA:     configv1alpha1.PKIECDSAKeyConfig{Curve: configv1alpha1.PKIECDSACurveP521},
 			},
-			want: mustECDSA(crypto.P521),
+			want: ecdsaKeySpec(crypto.P521),
 		},
 		{
 			name:    "algorithm unset",
@@ -151,13 +151,13 @@ func TestKeyPairGeneratorFromAPI(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := KeyPairGeneratorFromAPI(tc.input)
+			got, err := KeySpecFromAPI(tc.input)
 			if (err != nil) != tc.wantErr {
-				t.Errorf("KeyPairGeneratorFromAPI() error = %v, wantErr %v", err, tc.wantErr)
+				t.Errorf("KeySpecFromAPI() error = %v, wantErr %v", err, tc.wantErr)
 				return
 			}
 			if !tc.wantErr && got != tc.want {
-				t.Errorf("KeyPairGeneratorFromAPI() = %+v, want %+v", got, tc.want)
+				t.Errorf("KeySpecFromAPI() = %+v, want %+v", got, tc.want)
 			}
 		})
 	}

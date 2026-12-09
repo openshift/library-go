@@ -285,9 +285,11 @@ func (c RotatedSelfSignedCertKeySecret) setTargetCertKeyPairSecret(targetCertKey
 
 	var keyGen crypto.KeyPairGenerator
 	if c.PKIConfigProvider != nil {
-		var err error
-		keyGen, err = c.resolveKeyPairGenerator()
+		keySpec, err := c.resolveKeySpec()
 		if err != nil {
+			return nil, err
+		}
+		if keyGen, err = keySpec.KeyPairGenerator(); err != nil {
 			return nil, err
 		}
 	}
@@ -320,14 +322,14 @@ func (c RotatedSelfSignedCertKeySecret) setTLSAnnotationsOnTargetCertKeyPairSecr
 	c.CertCreator.SetAnnotations(certKeyPair, targetCertKeyPairSecret.Annotations)
 }
 
-func (c RotatedSelfSignedCertKeySecret) resolveKeyPairGenerator() (crypto.KeyPairGenerator, error) {
+func (c RotatedSelfSignedCertKeySecret) resolveKeySpec() (crypto.KeySpec, error) {
 	spec, err := c.PKIConfigProvider.Config()
 	if err != nil {
-		return nil, err
+		return crypto.KeySpec{}, err
 	}
 	cfg, err := pki.ResolveCertificateConfig(spec.Certificates, c.CertCreator.CertificateType(), c.CertificateName)
 	if err != nil {
-		return nil, err
+		return crypto.KeySpec{}, err
 	}
 	return cfg.Key, nil
 }
