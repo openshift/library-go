@@ -38,7 +38,7 @@ type PruneController struct {
 
 	operatorClient v1helpers.StaticPodOperatorClient
 
-	configMapGetter corev1client.ConfigMapsGetter
+	configMapClient corev1client.ConfigMapInterface
 	podGetter       corev1client.PodsGetter
 }
 
@@ -47,12 +47,61 @@ const (
 	defaultRevisionLimit = int32(5)
 )
 
-// NewPruneController creates a new pruning controller
+// NewPruneController creates a pruning controller using the supplied getter.
+// It is retained for existing callers; new static pod code should use
+// NewPruneControllerWithClient.
 func NewPruneController(
 	targetNamespace string,
 	podResourcePrefix string,
 	command []string,
 	configMapGetter corev1client.ConfigMapsGetter,
+	podGetter corev1client.PodsGetter,
+	operatorClient v1helpers.StaticPodOperatorClient,
+	kubeInformersForTargetNamespace informers.SharedInformerFactory,
+	eventRecorder events.Recorder,
+) factory.Controller {
+	return newPruneController(
+		targetNamespace,
+		podResourcePrefix,
+		command,
+		configMapGetter.ConfigMaps(targetNamespace),
+		podGetter,
+		operatorClient,
+		kubeInformersForTargetNamespace,
+		eventRecorder,
+	)
+}
+
+// NewPruneControllerWithClient creates a prune controller that uses the API
+// client directly for ConfigMap list, get, and delete operations. Pruning must
+// use an authoritative list; ConfigMaps are not deleted when that list fails.
+func NewPruneControllerWithClient(
+	targetNamespace string,
+	podResourcePrefix string,
+	command []string,
+	configMapClient corev1client.ConfigMapInterface,
+	podGetter corev1client.PodsGetter,
+	operatorClient v1helpers.StaticPodOperatorClient,
+	kubeInformersForTargetNamespace informers.SharedInformerFactory,
+	eventRecorder events.Recorder,
+) factory.Controller {
+	return newPruneController(
+		targetNamespace,
+		podResourcePrefix,
+		command,
+		configMapClient,
+		podGetter,
+		operatorClient,
+		kubeInformersForTargetNamespace,
+		eventRecorder,
+	)
+}
+
+func newPruneController(
+	targetNamespace string,
+	podResourcePrefix string,
+	command []string,
+	configMapClient corev1client.ConfigMapInterface,
 	podGetter corev1client.PodsGetter,
 	operatorClient v1helpers.StaticPodOperatorClient,
 	kubeInformersForTargetNamespace informers.SharedInformerFactory,
@@ -64,7 +113,7 @@ func NewPruneController(
 		command:           command,
 
 		operatorClient:  operatorClient,
-		configMapGetter: configMapGetter,
+		configMapClient: configMapClient,
 		podGetter:       podGetter,
 
 		prunerPodImageFn: getPrunerPodImageFromEnv,
@@ -164,7 +213,7 @@ func (c *PruneController) pruneDiskResources(ctx context.Context, recorder event
 }
 
 func (c *PruneController) pruneAPIResources(ctx context.Context, toKeep sets.Set[int32], latestAvailableRevision int32) error {
-	statusConfigMaps, err := c.configMapGetter.ConfigMaps(c.targetNamespace).List(ctx, metav1.ListOptions{})
+	statusConfigMaps, err := c.configMapClient.List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
 	}
@@ -184,7 +233,7 @@ func (c *PruneController) pruneAPIResources(ctx context.Context, toKeep sets.Set
 		if revision > int(latestAvailableRevision) {
 			continue
 		}
-		if err := c.configMapGetter.ConfigMaps(c.targetNamespace).Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+		if err := c.configMapClient.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
 			return err
 		}
 	}
@@ -224,7 +273,7 @@ func (c *PruneController) ensurePrunePod(ctx context.Context, recorder events.Re
 }
 
 func (c *PruneController) createStatusConfigMapOwnerRefs(ctx context.Context, revision int32) ([]metav1.OwnerReference, error) {
-	statusConfigMap, err := c.configMapGetter.ConfigMaps(c.targetNamespace).Get(ctx, fmt.Sprintf("revision-status-%d", revision), metav1.GetOptions{})
+	statusConfigMap, err := c.configMapClient.Get(ctx, fmt.Sprintf("revision-status-%d", revision), metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}

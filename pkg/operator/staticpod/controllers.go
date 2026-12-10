@@ -242,22 +242,24 @@ func (b *staticPodOperatorControllerBuilder) ToControllers() (manager.Controller
 		versionRecorder = status.NewVersionGetter()
 	}
 
-	// ensure that all controllers that need the secret/configmap informer-based clients
-	// need to wait for their synchronization before starting using WithInformer
-	configMapClient := v1helpers.CachedConfigMapGetter(b.kubeClient.CoreV1(), b.kubeNamespaceInformers)
-	secretClient := v1helpers.CachedSecretGetter(b.kubeClient.CoreV1(), b.kubeNamespaceInformers)
+	// Ensure the controllers that read ConfigMaps and Secrets from listers wait
+	// for those informers to synchronize before starting.
+	operandInformers := b.kubeNamespaceInformers.InformersFor(b.operandNamespace)
+	configMapClient := b.kubeClient.CoreV1().ConfigMaps(b.operandNamespace)
+	secretClient := b.kubeClient.CoreV1().Secrets(b.operandNamespace)
+	configMapLister := operandInformers.Core().V1().ConfigMaps().Lister().ConfigMaps(b.operandNamespace)
+	secretLister := operandInformers.Core().V1().Secrets().Lister().Secrets(b.operandNamespace)
 	podClient := b.kubeClient.CoreV1()
 	eventsClient := b.kubeClient.CoreV1()
 	pdbClient := b.kubeClient.PolicyV1()
 	saClient := b.kubeClient.CoreV1()
-	operandInformers := b.kubeNamespaceInformers.InformersFor(b.operandNamespace)
 	clusterInformers := b.kubeClusterInformers
 	infraInformers := b.configInformers.Config().V1().Infrastructures()
 
 	var errs []error
 
 	if len(b.operandNamespace) > 0 {
-		manager.WithController(revisioncontroller.NewRevisionController(
+		manager.WithController(revisioncontroller.NewRevisionControllerWithClientsAndListers(
 			b.operandName,
 			b.operandNamespace,
 			b.revisionConfigMaps,
@@ -265,7 +267,9 @@ func (b *staticPodOperatorControllerBuilder) ToControllers() (manager.Controller
 			operandInformers,
 			b.staticPodOperatorClient,
 			configMapClient,
+			configMapLister,
 			secretClient,
+			secretLister,
 			eventRecorder,
 			b.revisionControllerPrecondition,
 			b.revisionControllerReadinessCheck,
@@ -275,7 +279,7 @@ func (b *staticPodOperatorControllerBuilder) ToControllers() (manager.Controller
 	}
 
 	if len(b.installCommand) > 0 {
-		manager.WithController(installer.NewInstallerController(
+		manager.WithController(installer.NewInstallerControllerWithClientsAndListers(
 			b.operandName,
 			b.operandNamespace,
 			b.staticPodName,
@@ -286,7 +290,9 @@ func (b *staticPodOperatorControllerBuilder) ToControllers() (manager.Controller
 			clusterInformers,
 			b.staticPodOperatorClient,
 			configMapClient,
+			configMapLister,
 			secretClient,
+			secretLister,
 			podClient,
 			eventRecorder,
 		).WithCerts(
@@ -330,7 +336,7 @@ func (b *staticPodOperatorControllerBuilder) ToControllers() (manager.Controller
 	}
 
 	if len(b.pruneCommand) > 0 {
-		manager.WithController(prune.NewPruneController(
+		manager.WithController(prune.NewPruneControllerWithClient(
 			b.operandNamespace,
 			b.staticPodPrefix,
 			b.pruneCommand,
