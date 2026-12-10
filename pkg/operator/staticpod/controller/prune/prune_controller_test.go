@@ -338,7 +338,7 @@ func TestSync(t *testing.T) {
 				targetNamespace:   tc.targetNamespace,
 				podResourcePrefix: "test-pod",
 				command:           []string{"/bin/true"},
-				configMapGetter:   kubeClient.CoreV1(),
+				configMapClient:   kubeClient.CoreV1().ConfigMaps(tc.targetNamespace),
 				podGetter:         kubeClient.CoreV1(),
 				operatorClient:    fakeStaticPodOperatorClient,
 			}
@@ -352,7 +352,7 @@ func TestSync(t *testing.T) {
 			}
 
 			// check configmap still existing
-			statusConfigMaps, err := c.configMapGetter.ConfigMaps(tc.targetNamespace).List(context.TODO(), metav1.ListOptions{})
+			statusConfigMaps, err := c.configMapClient.List(context.TODO(), metav1.ListOptions{})
 			if err != nil {
 				t.Fatalf("unexpected error %q", err)
 			}
