@@ -11,7 +11,9 @@ https://github.com/openshift/library-go/pull/2197
 
 ---
 
-## PR 2: Rework of the progressing condition
+## PR 2: Rework of the progressing condition — MERGED
+
+https://github.com/openshift/library-go/pull/2203
 
 Based on PR 1.
 
@@ -38,15 +40,16 @@ Based on PR 1.
 
 ## PR 3: Rework of the degraded condition
 
-Based on PR 2. Branch: `pr3-degraded-rework`.
+Based on master (PR 2 merged). Branch: `pr3-degraded` (single commit, cherry-picked from the old local `pr3-degraded-rework` 008cc9f0f).
 
 ### New helpers in `pkg/apps/deployment/degraded.go`
 - `DeploymentDegradedCondition(deployment *appsv1.Deployment, podsLister, now) → (operatorv1.OperatorCondition, error)`
   - `ProgressDeadlineExceeded` → `True/ProgressDeadlineExceeded`
-  - Progressed + unavailable + failing pods → `True/UnavailablePod`
+  - Progressed + unavailable + (zero available OR failing pods) → `True/UnavailablePod` (zero available is reported immediately so a full outage is never masked)
   - Otherwise → `False/AsExpected`
-- `HasFailingPods(deployment, podsLister, now) (bool, error)` (exported): lists pods by `Spec.Selector`, skips terminating pods, applies `ProgressDeadlineSeconds` deadline and MinReadySeconds-based flapping detection
+- `HasFailingPods(deployment, podsLister, now) (bool, error)` (exported): lists pods by `Spec.Selector`, skips terminating pods and pods in a terminal phase (Succeeded/Failed), applies `ProgressDeadlineSeconds` deadline and MinReadySeconds-based flapping detection
 - `findPodReadyCondition` (unexported)
+- `status.go`: `PodContainersStatus` split into unexported `podContainersStatus(pods, selector)` so pods are listed once (no public API change)
 
 Note: `progressing.go` from PR 2 is retained — not rolled back. `pkg/apps/deployment` becomes a coherent library of deployment→operator-condition mappings.
 
@@ -70,10 +73,14 @@ Note: `progressing.go` from PR 2 is retained — not rolled back. `pkg/apps/depl
 - "zero available replicas, no pods exist"
 - "pod list error"
 - "terminating pod past deadline is not reported as failing"
-- "pod with flapping Ready condition detected as failing"
-- "pod with flapping Ready within combined deadline not flagged"
-- "stably ready pod past combined deadline not flagged as flapping"
+- "pod with flapping Ready condition after successful rollout detected as failing"
+- "pod with flapping Ready condition after successful rollout within combined deadline not flagged"
+- "stably ready pod after successful rollout past combined deadline not flagged as flapping"
 - "workload recovering from progress deadline exceeded"
+- "workload scaling with generation mismatch"
+- "partially available during scale-up, pods starting"
+- "partially available during scale-up, new pods failing"
+- "partially available during active rollout, pods starting"
 
 ---
 
@@ -100,8 +107,8 @@ Based on PR 2.
 ## Dependency order
 
 ```
-PR 1 (cleanup, MERGED) → PR 2 (progressing) → PR 3 (degraded)
+PR 1 (cleanup, MERGED) → PR 2 (progressing, MERGED) → PR 3 (degraded)
                                              → PR 4 (version)
 ```
 
-PR 1 is merged. PR 2 builds on PR 1. PRs 3 and 4 both build on PR 2 and are independent of each other. `podListErr` test infra is carried with PR 3 (first needed there); `versionRecorder` and `targetOperandVersion` are carried with PR 4.
+PRs 1 and 2 are merged. PRs 3 and 4 both build on PR 2 and are independent of each other. `podListErr` test infra is carried with PR 3 (first needed there); `versionRecorder` and `targetOperandVersion` are carried with PR 4.
