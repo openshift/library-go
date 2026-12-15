@@ -77,7 +77,7 @@ func readySince(t time.Time) *corev1.PodCondition {
 	return &corev1.PodCondition{Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(t)}
 }
 
-func TestDeploymentDegradedCondition(t *testing.T) {
+func TestDegradedCondition(t *testing.T) {
 	now := time.Now()
 	old := now.Add(-time.Hour)
 	recent := now.Add(-time.Minute)
@@ -87,7 +87,9 @@ func TestDeploymentDegradedCondition(t *testing.T) {
 		deployment *appsv1.Deployment
 		lister     *stubPodLister
 		expected   operatorv1.OperatorCondition
-		expectErr  bool
+		// expectedRecheck is the expected recheckAfter.
+		expectedRecheck time.Duration
+		expectErr       bool
 	}{
 		{
 			name:       "progress deadline exceeded is degraded even if all replicas are available",
@@ -117,10 +119,11 @@ func TestDeploymentDegradedCondition(t *testing.T) {
 			expected:   degradedAsExpected(),
 		},
 		{
-			name:       "partially available, pods still starting",
-			deployment: testDeployment(3, 2, progressed),
-			lister:     &stubPodLister{pods: []*corev1.Pod{testPod("a", recent, notReady())}},
-			expected:   degradedAsExpected(),
+			name:            "partially available, pods still starting, recheck at the deadline",
+			deployment:      testDeployment(3, 2, progressed),
+			lister:          &stubPodLister{pods: []*corev1.Pod{testPod("a", recent, notReady())}},
+			expected:        degradedAsExpected(),
+			expectedRecheck: 9*time.Minute + recheckMargin,
 		},
 		{
 			name:       "partially available, pod failing past deadline",
@@ -142,7 +145,8 @@ func TestDeploymentDegradedCondition(t *testing.T) {
 				}(),
 				testPod("replacement", recent, notReady()),
 			}},
-			expected: degradedAsExpected(),
+			expected:        degradedAsExpected(),
+			expectedRecheck: 9*time.Minute + recheckMargin,
 		},
 		{
 			name:       "no replicas available and no pods",
@@ -174,9 +178,12 @@ func TestDeploymentDegradedCondition(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			actual, err := DeploymentDegradedCondition(test.deployment, test.lister, now)
+			actual, recheckAfter, err := NewPodFailureTracker().DegradedCondition(test.deployment, test.lister, now)
 			if (err != nil) != test.expectErr {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			if recheckAfter != test.expectedRecheck {
+				t.Errorf("expected recheckAfter %v, got %v", test.expectedRecheck, recheckAfter)
 			}
 			if test.expectErr && !strings.Contains(err.Error(), "boom") {
 				t.Errorf("expected error to contain %q, got %v", "boom", err)
@@ -334,7 +341,7 @@ func TestHasFailingPods(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			actual, err := HasFailingPods(test.deployment, &stubPodLister{pods: test.pods, err: test.listErr}, now)
+			actual, err := NewPodFailureTracker().HasFailingPods(test.deployment, &stubPodLister{pods: test.pods, err: test.listErr}, now)
 			if (err != nil) != test.expectErr {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -343,6 +350,142 @@ func TestHasFailingPods(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPodFailureTracker(t *testing.T) {
+	t0 := time.Now()
+	deadline := 600 * time.Second // default ProgressDeadlineSeconds
+
+	// observation is a single evaluation of a pod at a given time.
+	type observation struct {
+		at  time.Duration // since t0
+		pod *corev1.Pod   // nil means that the pod is gone
+		// expectFailing is the expected result with the tracker.
+		expectFailing bool
+		// expectFailingStateless is the expected result with a fresh tracker.
+		expectFailingStateless bool
+	}
+	withUID := func(p *corev1.Pod) *corev1.Pod {
+		p.UID = "uid-a"
+		return p
+	}
+	created := t0.Add(-24 * time.Hour)
+	notReadyAt := func(d time.Duration) *corev1.Pod {
+		return withUID(testPod("a", created, notReadySince(t0.Add(d))))
+	}
+	readyAt := func(d time.Duration) *corev1.Pod {
+		return withUID(testPod("a", created, readySince(t0.Add(d))))
+	}
+
+	tests := []struct {
+		name         string
+		deployment   *appsv1.Deployment
+		observations []observation
+	}{
+		{
+			name:       "pod flapping between Ready and NotReady keeps its streak",
+			deployment: testDeployment(1, 0, progressed),
+			observations: []observation{
+				{at: 0, pod: notReadyAt(0)},
+				{at: 4 * time.Minute, pod: readyAt(2 * time.Minute)},
+				{at: 6 * time.Minute, pod: notReadyAt(5 * time.Minute)},
+				{at: 8 * time.Minute, pod: readyAt(7 * time.Minute)},
+				// NotReady again without having stayed Ready for the deadline:
+				// the streak started at t0, so the deadline has passed.
+				{at: 11 * time.Minute, pod: notReadyAt(9 * time.Minute), expectFailing: true},
+			},
+		},
+		{
+			name:       "single recovery gets the full deadline after staying Ready",
+			deployment: testDeployment(1, 0, progressed),
+			observations: []observation{
+				{at: 0, pod: notReadyAt(0)},
+				{at: 15 * time.Minute, pod: readyAt(time.Minute)},
+				{at: 21 * time.Minute, pod: notReadyAt(20 * time.Minute)},
+				{at: 31 * time.Minute, pod: notReadyAt(20 * time.Minute), expectFailing: true, expectFailingStateless: true},
+			},
+		},
+		{
+			name:       "unobserved Ready period that may have been stable starts a new streak",
+			deployment: testDeployment(1, 0, progressed),
+			observations: []observation{
+				{at: 0, pod: notReadyAt(0)},
+				{at: 31 * time.Minute, pod: notReadyAt(30 * time.Minute)},
+			},
+		},
+		{
+			name:       "pod that is gone is forgotten",
+			deployment: testDeployment(1, 0, progressed),
+			observations: []observation{
+				{at: 0, pod: notReadyAt(0)},
+				{at: 4 * time.Minute},
+				{at: 11 * time.Minute, pod: notReadyAt(9 * time.Minute)},
+			},
+		},
+		{
+			name: "Ready but not yet available within an expired streak is failing",
+			deployment: func() *appsv1.Deployment {
+				d := testDeployment(1, 0, progressed)
+				d.Spec.MinReadySeconds = 60
+				return d
+			}(),
+			observations: []observation{
+				{at: 0, pod: notReadyAt(0)},
+				{at: 11 * time.Minute, pod: readyAt(11*time.Minute - 30*time.Second), expectFailing: true, expectFailingStateless: true},
+				{at: 12 * time.Minute, pod: readyAt(11*time.Minute - 30*time.Second)},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tracker := NewPodFailureTracker()
+			for _, o := range test.observations {
+				var pods []*corev1.Pod
+				if o.pod != nil {
+					pods = []*corev1.Pod{o.pod}
+				}
+				now := t0.Add(o.at)
+
+				failing, err := tracker.HasFailingPods(test.deployment, &stubPodLister{pods: pods}, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if failing != o.expectFailing {
+					t.Errorf("at %v: expected failing=%v with tracker, got %v", o.at, o.expectFailing, failing)
+				}
+
+				failing, err = NewPodFailureTracker().HasFailingPods(test.deployment, &stubPodLister{pods: pods}, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if failing != o.expectFailingStateless {
+					t.Errorf("at %v: expected failing=%v with a fresh tracker, got %v", o.at, o.expectFailingStateless, failing)
+				}
+			}
+		})
+	}
+
+	t.Run("recheck is based on the tracked streak", func(t *testing.T) {
+		tracker := NewPodFailureTracker()
+		d := testDeployment(2, 1, progressed)
+		if _, err := tracker.HasFailingPods(d, &stubPodLister{pods: []*corev1.Pod{notReadyAt(0)}}, t0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tracker.HasFailingPods(d, &stubPodLister{pods: []*corev1.Pod{readyAt(2 * time.Minute)}}, t0.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		cond, recheckAfter, err := tracker.DegradedCondition(d, &stubPodLister{pods: []*corev1.Pod{notReadyAt(4 * time.Minute)}}, t0.Add(5*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cond.Status != operatorv1.ConditionFalse {
+			t.Errorf("expected Degraded=False, got %v", cond)
+		}
+		if expected := deadline - 5*time.Minute + recheckMargin; recheckAfter != expected {
+			t.Errorf("expected recheckAfter %v, got %v", expected, recheckAfter)
+		}
+	})
 }
 
 func TestFindPodReadyCondition(t *testing.T) {

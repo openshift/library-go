@@ -2,6 +2,7 @@ package workload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -9,10 +10,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	corev1listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
+	"github.com/openshift/library-go/pkg/apps/deployment"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
@@ -142,6 +145,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 0,
@@ -152,7 +156,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver", Namespace: "openshift-apiserver"},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver", Namespace: "openshift-apiserver"},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodPending,
 						ContainerStatuses: []corev1.ContainerStatus{
@@ -207,6 +211,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 0,
@@ -217,7 +222,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver", Namespace: "openshift-apiserver"},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver", Namespace: "openshift-apiserver"},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodPending,
 						ContainerStatuses: []corev1.ContainerStatus{
@@ -270,6 +275,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 3,
@@ -317,6 +323,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					Replicas:           3,
@@ -401,6 +408,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					ReadyReplicas:      2,
@@ -449,6 +457,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 2,
@@ -497,6 +506,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas:  2,
@@ -551,6 +561,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					Replicas:           4,
@@ -602,6 +613,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 3,
@@ -648,6 +660,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas:  0,
@@ -660,7 +673,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -708,6 +721,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 2,
@@ -719,7 +733,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-ready", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-ready", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -731,7 +745,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 					},
 				},
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-crash", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-crash", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -781,6 +795,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](5),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					Replicas:           3,
@@ -831,6 +846,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas:  1,
@@ -843,7 +859,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-new-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-new-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodPending,
 						Conditions: []corev1.PodCondition{
@@ -852,6 +868,22 @@ func TestUpdateOperatorStatus(t *testing.T) {
 						ContainerStatuses: []corev1.ContainerStatus{
 							{Name: "test", Ready: false, RestartCount: 0, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}},
 						},
+					},
+				},
+				// Failing pods that must not be selected: one with non-matching labels,
+				// one with matching labels in another namespace.
+				{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "other"}, Name: "other-crash", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					Status: corev1.PodStatus{
+						Phase:      corev1.PodRunning,
+						Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-crash", Namespace: "other-namespace", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					Status: corev1.PodStatus{
+						Phase:      corev1.PodRunning,
+						Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
 					},
 				},
 			},
@@ -890,6 +922,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](5),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas:  3,
@@ -902,7 +935,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-fail-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-fail-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -914,7 +947,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 					},
 				},
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-fail-2", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-fail-2", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -963,6 +996,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 2,
@@ -974,7 +1008,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-new", Namespace: "openshift-apiserver"},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-new", Namespace: "openshift-apiserver"},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodPending,
 						ContainerStatuses: []corev1.ContainerStatus{
@@ -1072,6 +1106,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas: 2,
@@ -1119,6 +1154,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas:  2,
@@ -1133,6 +1169,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:                       "apiserver-old",
+						Labels:                     testPodLabels(),
 						Namespace:                  "openshift-apiserver",
 						CreationTimestamp:          metav1.NewTime(time.Now().Add(-20 * time.Minute)),
 						DeletionTimestamp:          ptr.To(metav1.NewTime(time.Now().Add(-1 * time.Minute))),
@@ -1188,6 +1225,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas:        ptr.To[int32](3),
+					Selector:        testSelector(),
 					MinReadySeconds: 60,
 				},
 				Status: appsv1.DeploymentStatus{
@@ -1201,7 +1239,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-flap", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-15 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-flap", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-15 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -1252,6 +1290,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas:        ptr.To[int32](3),
+					Selector:        testSelector(),
 					MinReadySeconds: 300,
 				},
 				Status: appsv1.DeploymentStatus{
@@ -1265,7 +1304,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-8 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-8 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -1313,6 +1352,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas:        ptr.To[int32](3),
+					Selector:        testSelector(),
 					MinReadySeconds: 60,
 				},
 				Status: appsv1.DeploymentStatus{
@@ -1326,7 +1366,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -1338,7 +1378,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				// because the steady pod is available. But we need AvailableReplicas < desired,
 				// otherwise the desired code path is not hit.
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "apiserver-2", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-10 * time.Second))},
+					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-2", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-10 * time.Second))},
 					Status: corev1.PodStatus{
 						Phase: corev1.PodRunning,
 						Conditions: []corev1.PodCondition{
@@ -1382,6 +1422,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To[int32](3),
+					Selector: testSelector(),
 				},
 				Status: appsv1.DeploymentStatus{
 					AvailableReplicas:  3,
@@ -1462,14 +1503,20 @@ func TestUpdateOperatorStatus(t *testing.T) {
 
 			// act
 			target := &Controller{
-				operatorClient:  fakeOperatorClient,
-				targetNamespace: targetNs,
-				podsLister:      &fakePodLister{pods: scenario.pods, err: scenario.podListErr},
-				delegate:        delegate,
+				operatorClient:    fakeOperatorClient,
+				targetNamespace:   targetNs,
+				podsLister:        newFakePodLister(t, scenario.pods, scenario.podListErr),
+				podFailureTracker: deployment.NewPodFailureTracker(),
+				delegate:          delegate,
 			}
 
 			err := target.sync(context.TODO(), factory.NewSyncContext("workloadcontroller_test", events.NewInMemoryRecorder("workloadcontroller_test", clocktesting.NewFakePassiveClock(time.Now()))))
-			if err != nil && len(scenario.errors) == 0 && scenario.podListErr == nil {
+			switch {
+			case scenario.podListErr != nil:
+				if !errors.Is(err, scenario.podListErr) {
+					t.Fatalf("expected sync to return the pod list error %v, got %v", scenario.podListErr, err)
+				}
+			case err != nil && len(scenario.errors) == 0:
 				t.Fatal(err)
 			}
 
@@ -1486,31 +1533,52 @@ func TestUpdateOperatorStatus(t *testing.T) {
 	}
 }
 
+func testSelector() *metav1.LabelSelector {
+	return &metav1.LabelSelector{MatchLabels: testPodLabels()}
+}
+
+func testPodLabels() map[string]string {
+	return map[string]string{"app": "apiserver"}
+}
+
+// fakePodLister is backed by a real indexer, so that namespace and selector
+// filtering behave like in production, and can be made to return an error.
 type fakePodLister struct {
-	pods []*corev1.Pod
-	err  error
+	corev1listers.PodLister
+	err error
 }
 
-type fakePodNamespaceLister struct {
-	lister *fakePodLister
+func newFakePodLister(t *testing.T, pods []*corev1.Pod, err error) *fakePodLister {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, pod := range pods {
+		if addErr := indexer.Add(pod); addErr != nil {
+			t.Fatal(addErr)
+		}
+	}
+	return &fakePodLister{PodLister: corev1listers.NewPodLister(indexer), err: err}
 }
 
-func (f *fakePodNamespaceLister) List(selector labels.Selector) (ret []*corev1.Pod, err error) {
-	return f.lister.pods, f.lister.err
-}
-
-func (f *fakePodNamespaceLister) Get(name string) (*corev1.Pod, error) {
-	panic("implement me")
-}
-
-func (f *fakePodLister) List(selector labels.Selector) (ret []*corev1.Pod, err error) {
-	return f.pods, f.err
+func (f *fakePodLister) List(selector labels.Selector) ([]*corev1.Pod, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.PodLister.List(selector)
 }
 
 func (f *fakePodLister) Pods(namespace string) corev1listers.PodNamespaceLister {
-	return &fakePodNamespaceLister{
-		lister: f,
+	return &fakePodNamespaceLister{PodNamespaceLister: f.PodLister.Pods(namespace), err: f.err}
+}
+
+type fakePodNamespaceLister struct {
+	corev1listers.PodNamespaceLister
+	err error
+}
+
+func (f *fakePodNamespaceLister) List(selector labels.Selector) ([]*corev1.Pod, error) {
+	if f.err != nil {
+		return nil, f.err
 	}
+	return f.PodNamespaceLister.List(selector)
 }
 
 func areConditionsEqual(expectedConditions []operatorv1.OperatorCondition, actualConditions []operatorv1.OperatorCondition) error {

@@ -64,6 +64,8 @@ type Controller struct {
 	operandNamePrefix string
 
 	podsLister corev1listers.PodLister
+	// podFailureTracker follows pods flapping between Ready and NotReady across syncs.
+	podFailureTracker *deployment.PodFailureTracker
 
 	operatorClient v1helpers.OperatorClient
 	kubeClient     kubernetes.Interface
@@ -102,6 +104,7 @@ func NewController(instanceName, operatorNamespace, targetNamespace, targetOpera
 		operatorClient:         operatorClient,
 		kubeClient:             kubeClient,
 		podsLister:             podLister,
+		podFailureTracker:      deployment.NewPodFailureTracker(),
 		delegate:               delegate,
 		versionRecorder:        versionRecorder,
 		queue:                  workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), instanceName),
@@ -132,13 +135,13 @@ func (c *Controller) sync(ctx context.Context, controllerContext factory.SyncCon
 	}
 
 	if fulfilled, err := c.delegate.PreconditionFulfilled(ctx); err != nil {
-		return c.updateOperatorStatus(ctx, nil, false, false, []error{err})
+		return c.updateOperatorStatus(ctx, controllerContext, nil, false, false, []error{err})
 	} else if !fulfilled {
-		return c.updateOperatorStatus(ctx, nil, false, false, nil)
+		return c.updateOperatorStatus(ctx, controllerContext, nil, false, false, nil)
 	}
 
 	if deleted, operandName, err := c.delegate.WorkloadDeleted(ctx); err != nil {
-		return c.updateOperatorStatus(ctx, nil, false, false, []error{err})
+		return c.updateOperatorStatus(ctx, controllerContext, nil, false, false, []error{err})
 	} else if deleted {
 		// Server-Side-Apply with an empty operator status for the specific field manager will effectively
 		// remove any conditions and generations owned by it, because the respective API fields have 'map'
@@ -153,7 +156,7 @@ func (c *Controller) sync(ctx context.Context, controllerContext factory.SyncCon
 
 	workload, operatorConfigAtHighestGeneration, errs := c.delegate.Sync(ctx, controllerContext)
 
-	return c.updateOperatorStatus(ctx, workload, operatorConfigAtHighestGeneration, true, errs)
+	return c.updateOperatorStatus(ctx, controllerContext, workload, operatorConfigAtHighestGeneration, true, errs)
 }
 
 // shouldSync checks ManagementState to determine if we can run this operator, probably set by a cluster administrator.
@@ -175,7 +178,7 @@ func (c *Controller) shouldSync(ctx context.Context, operatorSpec *operatorv1.Op
 }
 
 // updateOperatorStatus updates the status based on the actual workload and errors that might have occurred during synchronization.
-func (c *Controller) updateOperatorStatus(ctx context.Context, workload *appsv1.Deployment, operatorConfigAtHighestGeneration bool, preconditionsReady bool, errs []error) (err error) {
+func (c *Controller) updateOperatorStatus(ctx context.Context, syncCtx factory.SyncContext, workload *appsv1.Deployment, operatorConfigAtHighestGeneration bool, preconditionsReady bool, errs []error) (err error) {
 	if errs == nil {
 		errs = []error{}
 	}
@@ -313,9 +316,14 @@ func (c *Controller) updateOperatorStatus(ctx context.Context, workload *appsv1.
 	// Degraded is reported when the progress deadline has been exceeded, or when the workload
 	// is not rolling out and is missing available replicas, with either none available
 	// or some pods failing. Errors from inspecting the pods are surfaced via WorkloadDegraded (SyncError).
-	degradedCond, err := deployment.DeploymentDegradedCondition(workload, c.podsLister, time.Now())
+	degradedCond, recheckAfter, err := c.podFailureTracker.DegradedCondition(workload, c.podsLister, time.Now())
 	if err != nil {
 		errs = append(errs, err)
+	}
+	// A pod reaching its deadline does not necessarily trigger an informer event,
+	// so make sure the condition is evaluated again by then.
+	if recheckAfter > 0 {
+		syncCtx.Queue().AddAfter(syncCtx.QueueKey(), recheckAfter)
 	}
 	deploymentDegradedCondition = deploymentDegradedCondition.
 		WithStatus(degradedCond.Status).
