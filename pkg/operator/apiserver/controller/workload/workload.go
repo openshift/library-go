@@ -302,6 +302,9 @@ func (c *Controller) updateOperatorStatus(ctx context.Context, syncCtx factory.S
 	}
 	status.WithConditions(deploymentAvailableCondition, deploymentDegradedCondition, deploymentProgressingCondition, workloadDegradedCondition)
 	if err := c.operatorClient.ApplyOperatorStatus(ctx, c.controllerInstanceName, status); err != nil {
+		if syncErr != nil {
+			return errors.Join(syncErr, err)
+		}
 		return err
 	}
 	return syncErr

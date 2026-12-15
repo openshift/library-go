@@ -16,6 +16,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
+	applyoperatorv1 "github.com/openshift/client-go/operator/applyconfigurations/operator/v1"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
@@ -1136,6 +1137,43 @@ func TestUpdateOperatorStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+type failingStatusClient struct {
+	v1helpers.OperatorClient
+	err error
+}
+
+func (c failingStatusClient) ApplyOperatorStatus(context.Context, string, *applyoperatorv1.OperatorStatusApplyConfiguration) error {
+	return c.err
+}
+
+func TestUpdateOperatorStatusApplyError(t *testing.T) {
+	applyErr := errors.New("status apply failed")
+	listErr := errors.New("pod list failed")
+	workload := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "apiserver", Namespace: "openshift-apiserver"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](2), Selector: testSelector()},
+		Status: appsv1.DeploymentStatus{
+			AvailableReplicas: 1,
+			Conditions: []appsv1.DeploymentCondition{
+				{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
+			},
+		},
+	}
+	c := &Controller{operatorClient: failingStatusClient{err: applyErr}, kubeClient: fake.NewSimpleClientset()}
+	syncCtx := factory.NewSyncContext("workload", events.NewInMemoryRecorder("workload", clocktesting.NewFakePassiveClock(time.Now())))
+	defer syncCtx.Queue().ShutDown()
+
+	c.podsLister = newFakePodLister(t, nil, nil)
+	if err := c.updateOperatorStatus(t.Context(), syncCtx, workload, false, true, nil); err != applyErr {
+		t.Fatalf("got %v, want the original apply error", err)
+	}
+	c.podsLister = newFakePodLister(t, nil, listErr)
+	err := c.updateOperatorStatus(t.Context(), syncCtx, workload, false, true, nil)
+	if !errors.Is(err, listErr) || !errors.Is(err, applyErr) {
+		t.Fatalf("got %v, want both the pod list and apply errors", err)
 	}
 }
 
