@@ -36,28 +36,19 @@ func makePod(mutateFn func(pod *corev1.Pod)) *corev1.Pod {
 }
 
 type fakePodLister struct {
+	err  error
 	pods []*corev1.Pod
 }
 
 func (f *fakePodLister) List(selector labels.Selector) ([]*corev1.Pod, error) {
-	panic("implement me")
+	return f.pods, f.err
 }
 
 func (f *fakePodLister) Pods(namespace string) v1.PodNamespaceLister {
-	return &fakePodNamespacer{
-		pods: f.pods,
-	}
+	return f
 }
 
-type fakePodNamespacer struct {
-	pods []*corev1.Pod
-}
-
-func (f *fakePodNamespacer) List(selector labels.Selector) ([]*corev1.Pod, error) {
-	return f.pods, nil
-}
-
-func (f *fakePodNamespacer) Get(name string) (*corev1.Pod, error) {
+func (f *fakePodLister) Get(name string) (*corev1.Pod, error) {
 	panic("implement me")
 }
 

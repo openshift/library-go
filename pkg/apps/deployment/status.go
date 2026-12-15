@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"fmt"
+	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -17,12 +18,14 @@ func PodContainersStatus(deployment *appsv1.Deployment, podClient corelistersv1.
 	if err != nil {
 		return nil, err
 	}
-	return podContainersStatus(deploymentPods, selector), nil
+	if len(deploymentPods) == 0 {
+		return []string{fmt.Sprintf("no pods found with labels %q", selector.String())}, nil
+	}
+	return podContainersStatus(deploymentPods), nil
 }
 
 // podContainersStatus implements PodContainersStatus for already listed pods.
-// The selector is only used to describe the pods in the message when there are none.
-func podContainersStatus(deploymentPods []*corev1.Pod, selector labels.Selector) []string {
+func podContainersStatus(deploymentPods []*corev1.Pod) []string {
 	containerStates := []string{}
 
 	for i := range deploymentPods {
@@ -31,7 +34,7 @@ func podContainersStatus(deploymentPods []*corev1.Pod, selector labels.Selector)
 		restartCount := 0
 		notReadyCount := 0
 
-		for _, c := range append(deploymentPods[i].Status.ContainerStatuses, deploymentPods[i].Status.InitContainerStatuses...) {
+		for _, c := range slices.Concat(deploymentPods[i].Status.ContainerStatuses, deploymentPods[i].Status.InitContainerStatuses) {
 			if c.Ready {
 				continue
 			}
@@ -73,9 +76,6 @@ func podContainersStatus(deploymentPods []*corev1.Pod, selector labels.Selector)
 		}
 	}
 
-	if len(deploymentPods) == 0 {
-		containerStates = append(containerStates, fmt.Sprintf("no pods found with labels %q", selector.String()))
-	}
 	return containerStates
 }
 

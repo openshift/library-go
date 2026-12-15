@@ -15,7 +15,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/workqueue"
+
 	"k8s.io/utils/ptr"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
@@ -25,10 +25,6 @@ import (
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/status"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
-)
-
-const (
-	workQueueKey = "key"
 )
 
 // Delegate captures a set of methods that hold a custom logic
@@ -65,13 +61,12 @@ type Controller struct {
 
 	podsLister corev1listers.PodLister
 	// podFailureTracker follows pods flapping between Ready and NotReady across syncs.
-	podFailureTracker *deployment.PodFailureTracker
+	podFailureTracker deployment.PodFailureTracker
 
 	operatorClient v1helpers.OperatorClient
 	kubeClient     kubernetes.Interface
 
 	delegate           Delegate
-	queue              workqueue.RateLimitingInterface
 	versionRecorder    status.VersionGetter
 	preRunCachesSynced []cache.InformerSynced
 }
@@ -83,7 +78,8 @@ type Controller struct {
 //
 // the "operatorNamespace" is used to set "version-mapping" in the correct namespace
 //
-// the "targetNamespace" represent the namespace for the managed resource (DaemonSet)
+// targetNamespace is the namespace of the managed Deployment. The kubeClient
+// needs to list ReplicaSets there to identify the Deployment's pods.
 func NewController(instanceName, operatorNamespace, targetNamespace, targetOperandVersion, operandNamePrefix, conditionsPrefix string,
 	operatorClient v1helpers.OperatorClient,
 	kubeClient kubernetes.Interface,
@@ -104,10 +100,8 @@ func NewController(instanceName, operatorNamespace, targetNamespace, targetOpera
 		operatorClient:         operatorClient,
 		kubeClient:             kubeClient,
 		podsLister:             podLister,
-		podFailureTracker:      deployment.NewPodFailureTracker(),
 		delegate:               delegate,
 		versionRecorder:        versionRecorder,
-		queue:                  workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), instanceName),
 	}
 
 	c := factory.New()
@@ -178,11 +172,7 @@ func (c *Controller) shouldSync(ctx context.Context, operatorSpec *operatorv1.Op
 }
 
 // updateOperatorStatus updates the status based on the actual workload and errors that might have occurred during synchronization.
-func (c *Controller) updateOperatorStatus(ctx context.Context, syncCtx factory.SyncContext, workload *appsv1.Deployment, operatorConfigAtHighestGeneration bool, preconditionsReady bool, errs []error) (err error) {
-	if errs == nil {
-		errs = []error{}
-	}
-
+func (c *Controller) updateOperatorStatus(ctx context.Context, syncCtx factory.SyncContext, workload *appsv1.Deployment, operatorConfigAtHighestGeneration bool, preconditionsReady bool, errs []error) error {
 	deploymentAvailableCondition := applyoperatorv1.OperatorCondition().
 		WithType(fmt.Sprintf("%sDeployment%s", c.conditionsPrefix, operatorv1.OperatorStatusTypeAvailable))
 
@@ -207,147 +197,114 @@ func (c *Controller) updateOperatorStatus(ctx context.Context, syncCtx factory.S
 		)
 	}
 
-	defer func() {
-		status = status.WithConditions(
-			deploymentAvailableCondition,
-			deploymentDegradedCondition,
-			deploymentProgressingCondition,
-			workloadDegradedCondition,
-		)
-
-		if applyError := c.operatorClient.ApplyOperatorStatus(ctx, c.controllerInstanceName, status); applyError != nil {
-			err = applyError
-		}
-	}()
-
-	if !preconditionsReady {
-		message := errMessage(errs)
-		if len(message) == 0 {
+	var reason, message string
+	switch {
+	case !preconditionsReady:
+		reason = "PreconditionNotFulfilled"
+		message = errMessage(errs)
+		if message == "" {
 			message = "the operator didn't specify what preconditions are missing"
 		}
 
-		// we are degraded, not available and we are not progressing
-
-		deploymentDegradedCondition = deploymentDegradedCondition.
+		deploymentDegradedCondition.
 			WithStatus(operatorv1.ConditionTrue).
-			WithReason("PreconditionNotFulfilled").
+			WithReason(reason).
 			WithMessage(message)
 
-		deploymentAvailableCondition = deploymentAvailableCondition.
+		deploymentAvailableCondition.
 			WithStatus(operatorv1.ConditionFalse).
-			WithReason("PreconditionNotFulfilled")
+			WithReason(reason)
 
-		deploymentProgressingCondition = deploymentProgressingCondition.
+		deploymentProgressingCondition.
 			WithStatus(operatorv1.ConditionFalse).
-			WithReason("PreconditionNotFulfilled")
+			WithReason(reason)
 
-		workloadDegradedCondition = workloadDegradedCondition.
-			WithStatus(operatorv1.ConditionTrue).
-			WithReason("PreconditionNotFulfilled").
+	case workload == nil:
+		reason = "NoDeployment"
+		message = fmt.Sprintf("deployment for namespace %s: could not be retrieved", c.targetNamespace)
+		deploymentAvailableCondition.
+			WithStatus(operatorv1.ConditionFalse).
+			WithReason(reason).
 			WithMessage(message)
 
-		return kerrors.NewAggregate(errs)
-	}
+		deploymentProgressingCondition.
+			WithStatus(operatorv1.ConditionTrue).
+			WithReason(reason).
+			WithMessage(message)
 
-	// Errors can be appended to errs while computing the conditions below,
-	// so SyncError is evaluated on return, overriding the other WorkloadDegraded reasons.
-	// Deferred calls run in LIFO order, so this runs before the status is applied above.
-	defer func() {
-		if len(errs) > 0 {
-			workloadDegradedCondition = workloadDegradedCondition.
+		deploymentDegradedCondition.
+			WithStatus(operatorv1.ConditionTrue).
+			WithReason(reason).
+			WithMessage(message)
+
+	default:
+		if workload.Status.AvailableReplicas == 0 {
+			deploymentAvailableCondition.
+				WithStatus(operatorv1.ConditionFalse).
+				WithReason("NoPod").
+				WithMessage(fmt.Sprintf("no %s.%s pods available on any node", workload.Name, c.targetNamespace))
+		} else {
+			deploymentAvailableCondition.
 				WithStatus(operatorv1.ConditionTrue).
-				WithReason("SyncError").
-				WithMessage(errMessage(errs))
+				WithReason("AsExpected")
 		}
-	}()
 
-	if workload == nil {
-		message := fmt.Sprintf("deployment for namespace %s: could not be retrieved", c.targetNamespace)
-		deploymentAvailableCondition = deploymentAvailableCondition.
-			WithStatus(operatorv1.ConditionFalse).
-			WithReason("NoDeployment").
-			WithMessage(message)
+		// DeploymentProgressingCondition does not account for terminating pods, which
+		// don't appear in any of the other status fields but still can exist in a state
+		// where they are accepting connections and would contribute to unexpected behavior
+		// when we report Progressing=False. The case of too many pods might occur for
+		// example if `TerminationGracePeriodSeconds` is set.
+		//
+		// The workload should ensure this does not happen by using for example EnsureAtMostOnePodPerNode
+		// so that the old pods terminate before the new ones are started.
+		progressingCond := deployment.DeploymentProgressingCondition(workload)
+		deploymentProgressingCondition.
+			WithStatus(progressingCond.Status).
+			WithReason(progressingCond.Reason).
+			WithMessage(progressingCond.Message)
 
-		deploymentProgressingCondition = deploymentProgressingCondition.
-			WithStatus(operatorv1.ConditionTrue).
-			WithReason("NoDeployment").
-			WithMessage(message)
+		degradedCond, recheckAfter, err := c.podFailureTracker.DegradedCondition(ctx, workload, c.podsLister, c.kubeClient.AppsV1(), time.Now())
+		if err != nil {
+			errs = append(errs, err)
+		}
+		// A pod reaching its deadline does not necessarily trigger an informer event,
+		// so make sure the condition is evaluated again by then.
+		if recheckAfter > 0 {
+			syncCtx.Queue().AddAfter(syncCtx.QueueKey(), recheckAfter)
+		}
+		deploymentDegradedCondition.
+			WithStatus(degradedCond.Status).
+			WithReason(degradedCond.Reason).
+			WithMessage(degradedCond.Message)
 
-		deploymentDegradedCondition = deploymentDegradedCondition.
-			WithStatus(operatorv1.ConditionTrue).
-			WithReason("NoDeployment").
-			WithMessage(message)
+		desiredReplicas := ptr.Deref(workload.Spec.Replicas, 1)
+		// During a rollout the default maxSurge (25%) will allow the available
+		// replicas to temporarily exceed the desired replica count.
+		workloadHasAllPodsAvailable := workload.Status.AvailableReplicas >= desiredReplicas
 
-		workloadDegradedCondition = workloadDegradedCondition.
-			WithStatus(operatorv1.ConditionTrue).
-			WithReason("NoDeployment").
-			WithMessage(message)
-
-		return kerrors.NewAggregate(errs)
+		// if the deployment is all available and at the expected generation, then update the version to the latest
+		// when we update, the image pull spec should immediately be different, which should immediately cause a deployment rollout
+		// which should immediately result in a deployment generation diff, which should cause this block to be skipped until it is ready.
+		workloadAtHighestGeneration := workload.ObjectMeta.Generation == workload.Status.ObservedGeneration
+		workloadHasAllPodsUpdated := workload.Status.UpdatedReplicas == desiredReplicas
+		if workloadAtHighestGeneration && workloadHasAllPodsAvailable && workloadHasAllPodsUpdated && operatorConfigAtHighestGeneration {
+			c.versionRecorder.SetVersion(c.constructOperandNameFor(workload.Name), c.targetOperandVersion)
+		}
 	}
-
-	workloadDegradedCondition = workloadDegradedCondition.WithStatus(operatorv1.ConditionFalse)
-
-	if workload.Status.AvailableReplicas == 0 {
-		deploymentAvailableCondition = deploymentAvailableCondition.
-			WithStatus(operatorv1.ConditionFalse).
-			WithReason("NoPod").
-			WithMessage(fmt.Sprintf("no %s.%s pods available on any node", workload.Name, c.targetNamespace))
+	syncErr := kerrors.NewAggregate(errs)
+	if preconditionsReady && syncErr != nil {
+		reason, message = "SyncError", errMessage(errs)
+	}
+	if reason == "" {
+		workloadDegradedCondition.WithStatus(operatorv1.ConditionFalse)
 	} else {
-		deploymentAvailableCondition = deploymentAvailableCondition.
-			WithStatus(operatorv1.ConditionTrue).
-			WithReason("AsExpected")
+		workloadDegradedCondition.WithStatus(operatorv1.ConditionTrue).WithReason(reason).WithMessage(message)
 	}
-
-	// DeploymentProgressingCondition does not account for terminating pods, which
-	// don't appear in any of the other status fields but still can exist in a state
-	// where they are accepting connections and would contribute to unexpected behavior
-	// when we report Progressing=False. The case of too many pods might occur for
-	// example if `TerminationGracePeriodSeconds` is set.
-	//
-	// The workload should ensure this does not happen by using for example EnsureAtMostOnePodPerNode
-	// so that the old pods terminate before the new ones are started.
-	progressingCond := deployment.DeploymentProgressingCondition(workload)
-	deploymentProgressingCondition = deploymentProgressingCondition.
-		WithStatus(progressingCond.Status).
-		WithReason(progressingCond.Reason).
-		WithMessage(progressingCond.Message)
-
-	// Degraded is reported when the progress deadline has been exceeded, or when the workload
-	// is not rolling out and is missing available replicas, with either none available
-	// or some pods failing. Errors from inspecting the pods are surfaced via WorkloadDegraded (SyncError).
-	degradedCond, recheckAfter, err := c.podFailureTracker.DegradedCondition(workload, c.podsLister, time.Now())
-	if err != nil {
-		errs = append(errs, err)
+	status.WithConditions(deploymentAvailableCondition, deploymentDegradedCondition, deploymentProgressingCondition, workloadDegradedCondition)
+	if err := c.operatorClient.ApplyOperatorStatus(ctx, c.controllerInstanceName, status); err != nil {
+		return err
 	}
-	// A pod reaching its deadline does not necessarily trigger an informer event,
-	// so make sure the condition is evaluated again by then.
-	if recheckAfter > 0 {
-		syncCtx.Queue().AddAfter(syncCtx.QueueKey(), recheckAfter)
-	}
-	deploymentDegradedCondition = deploymentDegradedCondition.
-		WithStatus(degradedCond.Status).
-		WithReason(degradedCond.Reason).
-		WithMessage(degradedCond.Message)
-
-	desiredReplicas := ptr.Deref(workload.Spec.Replicas, 1)
-	// During a rollout the default maxSurge (25%) will allow the available
-	// replicas to temporarily exceed the desired replica count.
-	workloadHasAllPodsAvailable := workload.Status.AvailableReplicas >= desiredReplicas
-
-	// if the deployment is all available and at the expected generation, then update the version to the latest
-	// when we update, the image pull spec should immediately be different, which should immediately cause a deployment rollout
-	// which should immediately result in a deployment generation diff, which should cause this block to be skipped until it is ready.
-	workloadAtHighestGeneration := workload.ObjectMeta.Generation == workload.Status.ObservedGeneration
-	workloadHasAllPodsUpdated := workload.Status.UpdatedReplicas == desiredReplicas
-	if workloadAtHighestGeneration && workloadHasAllPodsAvailable && workloadHasAllPodsUpdated && operatorConfigAtHighestGeneration {
-		c.versionRecorder.SetVersion(c.constructOperandNameFor(workload.Name), c.targetOperandVersion)
-	}
-
-	if len(errs) > 0 {
-		return kerrors.NewAggregate(errs)
-	}
-	return nil
+	return syncErr
 }
 
 func (c *Controller) constructOperandNameFor(name string) string {

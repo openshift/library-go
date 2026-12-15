@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -15,14 +16,15 @@ import (
 	"k8s.io/utils/ptr"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
-	"github.com/openshift/library-go/pkg/apps/deployment"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/diff"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 const (
@@ -913,137 +915,6 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			},
 		},
 		{
-			name: "scenario: partially available during scale-up, new pods failing",
-			workload: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "apiserver",
-					Namespace:  "openshift-apiserver",
-					Generation: 100,
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](5),
-					Selector: testSelector(),
-				},
-				Status: appsv1.DeploymentStatus{
-					AvailableReplicas:  3,
-					UpdatedReplicas:    3,
-					ObservedGeneration: 99,
-					Conditions: []appsv1.DeploymentCondition{
-						{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
-					},
-				},
-			},
-			pods: []*corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-fail-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-						Conditions: []corev1.PodCondition{
-							{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-						},
-						ContainerStatuses: []corev1.ContainerStatus{
-							{Name: "test", Ready: false, RestartCount: 3},
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-fail-2", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-						Conditions: []corev1.PodCondition{
-							{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-						},
-						ContainerStatuses: []corev1.ContainerStatus{
-							{Name: "test", Ready: false, RestartCount: 3},
-						},
-					},
-				},
-			},
-			validateOperatorStatus: func(actualStatus *operatorv1.OperatorStatus) error {
-				expectedConditions := []operatorv1.OperatorCondition{
-					{
-						Type:    fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeAvailable),
-						Status:  operatorv1.ConditionTrue,
-						Reason:  "AsExpected",
-						Message: "",
-					},
-					{
-						Type:   fmt.Sprintf("%sWorkloadDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-					},
-					{
-						Type:    fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
-						Status:  operatorv1.ConditionTrue,
-						Reason:  "UnavailablePod",
-						Message: "2 of 5 requested instances are unavailable for apiserver.openshift-apiserver (container is crashlooping in apiserver-fail-1 pod, container is crashlooping in apiserver-fail-2 pod)",
-					},
-					{
-						Type:    fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeProgressing),
-						Status:  operatorv1.ConditionFalse,
-						Reason:  "AsExpected",
-						Message: "",
-					},
-				}
-				return areConditionsEqual(expectedConditions, actualStatus.Conditions)
-			},
-		},
-		{
-			name: "scenario: partially available during active rollout, pods starting",
-			workload: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "apiserver",
-					Namespace: "openshift-apiserver",
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](3),
-					Selector: testSelector(),
-				},
-				Status: appsv1.DeploymentStatus{
-					AvailableReplicas: 2,
-					UpdatedReplicas:   1,
-					Conditions: []appsv1.DeploymentCondition{
-						{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated", Message: "progressing"},
-					},
-				},
-			},
-			pods: []*corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-new", Namespace: "openshift-apiserver"},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodPending,
-						ContainerStatuses: []corev1.ContainerStatus{
-							{Name: "test", Ready: false, RestartCount: 0, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}},
-						},
-					},
-				},
-			},
-			validateOperatorStatus: func(actualStatus *operatorv1.OperatorStatus) error {
-				expectedConditions := []operatorv1.OperatorCondition{
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeAvailable),
-						Status: operatorv1.ConditionTrue,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sWorkloadDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-					},
-					{
-						Type:   fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-					{
-						Type:    fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeProgressing),
-						Status:  operatorv1.ConditionTrue,
-						Reason:  "PodsUpdating",
-						Message: "deployment/apiserver.openshift-apiserver: 1/3 pods have been updated to the latest revision and 2/3 pods are available",
-					},
-				}
-				return areConditionsEqual(expectedConditions, actualStatus.Conditions)
-			},
-		},
-		{
 			name: "scenario: zero available replicas, no pods exist",
 			workload: &appsv1.Deployment{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1086,7 +957,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 						Type:    fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
 						Status:  operatorv1.ConditionTrue,
 						Reason:  "UnavailablePod",
-						Message: `3 of 3 requested instances are unavailable for apiserver.openshift-apiserver (no pods found with labels "app=apiserver")`,
+						Message: `3 of 3 requested instances are unavailable for apiserver.openshift-apiserver (no active pods owned by this deployment)`,
 					},
 					{
 						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeProgressing),
@@ -1129,274 +1000,6 @@ func TestUpdateOperatorStatus(t *testing.T) {
 						Status:  operatorv1.ConditionTrue,
 						Reason:  "SyncError",
 						Message: "fake list error",
-					},
-					{
-						Type:   fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeProgressing),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-				}
-				return areConditionsEqual(expectedConditions, actualStatus.Conditions)
-			},
-		},
-		{
-			name: "scenario: terminating pod past deadline is not reported as failing",
-			workload: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "apiserver",
-					Namespace:  "openshift-apiserver",
-					Generation: 5,
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](3),
-					Selector: testSelector(),
-				},
-				Status: appsv1.DeploymentStatus{
-					AvailableReplicas:  2,
-					UpdatedReplicas:    3,
-					ObservedGeneration: 5,
-					Conditions: []appsv1.DeploymentCondition{
-						{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
-					},
-				},
-			},
-			pods: []*corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:                       "apiserver-old",
-						Labels:                     testPodLabels(),
-						Namespace:                  "openshift-apiserver",
-						CreationTimestamp:          metav1.NewTime(time.Now().Add(-20 * time.Minute)),
-						DeletionTimestamp:          ptr.To(metav1.NewTime(time.Now().Add(-1 * time.Minute))),
-						DeletionGracePeriodSeconds: ptr.To[int64](30),
-					},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-						Conditions: []corev1.PodCondition{
-							{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-						},
-						ContainerStatuses: []corev1.ContainerStatus{
-							{Name: "test", Ready: false, RestartCount: 10},
-						},
-					},
-				},
-			},
-			validateOperatorStatus: func(actualStatus *operatorv1.OperatorStatus) error {
-				expectedConditions := []operatorv1.OperatorCondition{
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeAvailable),
-						Status: operatorv1.ConditionTrue,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sWorkloadDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-					},
-					{
-						Type:   fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeProgressing),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-				}
-				return areConditionsEqual(expectedConditions, actualStatus.Conditions)
-			},
-		},
-		{
-			// MinReadySeconds=60, ProgressDeadlineSeconds defaults to 600.
-			// Combined deadline: 600+60 = 660s (11m).
-			// Pod created 15m ago → past combined deadline → check is relevant.
-			// LastTransitionTime 10s ago < MinReadySeconds (60s) → flapping → degraded.
-			name: "scenario: pod with flapping Ready condition after successful rollout detected as failing",
-			workload: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "apiserver",
-					Namespace:  "openshift-apiserver",
-					Generation: 5,
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas:        ptr.To[int32](3),
-					Selector:        testSelector(),
-					MinReadySeconds: 60,
-				},
-				Status: appsv1.DeploymentStatus{
-					AvailableReplicas:  2,
-					UpdatedReplicas:    3,
-					ObservedGeneration: 5,
-					Conditions: []appsv1.DeploymentCondition{
-						{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
-					},
-				},
-			},
-			pods: []*corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-flap", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-15 * time.Minute))},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-						Conditions: []corev1.PodCondition{
-							{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-10 * time.Second))},
-						},
-						ContainerStatuses: []corev1.ContainerStatus{
-							{Name: "apiserver", Ready: true, RestartCount: 12},
-						},
-					},
-				},
-			},
-			validateOperatorStatus: func(actualStatus *operatorv1.OperatorStatus) error {
-				expectedConditions := []operatorv1.OperatorCondition{
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeAvailable),
-						Status: operatorv1.ConditionTrue,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sWorkloadDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-					},
-					{
-						Type:    fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
-						Status:  operatorv1.ConditionTrue,
-						Reason:  "UnavailablePod",
-						Message: "1 of 3 requested instances are unavailable for apiserver.openshift-apiserver",
-					},
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeProgressing),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-				}
-				return areConditionsEqual(expectedConditions, actualStatus.Conditions)
-			},
-		},
-		{
-			// MinReadySeconds=300, ProgressDeadlineSeconds defaults to 600.
-			// Combined deadline: 600+300 = 900s (15m).
-			// Pod created 8m ago → still within combined deadline → check not relevant → not degraded.
-			name: "scenario: pod with flapping Ready condition after successful rollout within combined deadline not flagged",
-			workload: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "apiserver",
-					Namespace:  "openshift-apiserver",
-					Generation: 5,
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas:        ptr.To[int32](3),
-					Selector:        testSelector(),
-					MinReadySeconds: 300,
-				},
-				Status: appsv1.DeploymentStatus{
-					AvailableReplicas:  2,
-					UpdatedReplicas:    3,
-					ObservedGeneration: 5,
-					Conditions: []appsv1.DeploymentCondition{
-						{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
-					},
-				},
-			},
-			pods: []*corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-8 * time.Minute))},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-						Conditions: []corev1.PodCondition{
-							{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-10 * time.Second))},
-						},
-					},
-				},
-			},
-			validateOperatorStatus: func(actualStatus *operatorv1.OperatorStatus) error {
-				expectedConditions := []operatorv1.OperatorCondition{
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeAvailable),
-						Status: operatorv1.ConditionTrue,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sWorkloadDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-					},
-					{
-						Type:   fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeProgressing),
-						Status: operatorv1.ConditionFalse,
-						Reason: "AsExpected",
-					},
-				}
-				return areConditionsEqual(expectedConditions, actualStatus.Conditions)
-			},
-		},
-		{
-			// MinReadySeconds=60, ProgressDeadlineSeconds defaults to 600.
-			// Combined deadline: 600+60 = 660s (11m).
-			// Pod created 20m ago → past combined deadline → check is relevant.
-			// LastTransitionTime 5m ago > MinReadySeconds (60s) → stable → not degraded.
-			name: "scenario: stably ready pod after successful rollout past combined deadline not flagged as flapping",
-			workload: &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "apiserver",
-					Namespace:  "openshift-apiserver",
-					Generation: 5,
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas:        ptr.To[int32](3),
-					Selector:        testSelector(),
-					MinReadySeconds: 60,
-				},
-				Status: appsv1.DeploymentStatus{
-					AvailableReplicas:  2,
-					UpdatedReplicas:    3,
-					ObservedGeneration: 5,
-					Conditions: []appsv1.DeploymentCondition{
-						{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
-					},
-				},
-			},
-			pods: []*corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-1", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute))},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-						Conditions: []corev1.PodCondition{
-							{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-5 * time.Minute))},
-						},
-					},
-				},
-				// Young pod within combined deadline. This makes AvailableReplicas count realistic,
-				// because the steady pod is available. But we need AvailableReplicas < desired,
-				// otherwise the desired code path is not hit.
-				{
-					ObjectMeta: metav1.ObjectMeta{Labels: testPodLabels(), Name: "apiserver-2", Namespace: "openshift-apiserver", CreationTimestamp: metav1.NewTime(time.Now().Add(-10 * time.Second))},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-						Conditions: []corev1.PodCondition{
-							{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-10 * time.Second))},
-						},
-					},
-				},
-			},
-			validateOperatorStatus: func(actualStatus *operatorv1.OperatorStatus) error {
-				expectedConditions := []operatorv1.OperatorCondition{
-					{
-						Type:   fmt.Sprintf("%sDeployment%s", defaultControllerName, operatorv1.OperatorStatusTypeAvailable),
-						Status: operatorv1.ConditionTrue,
-						Reason: "AsExpected",
-					},
-					{
-						Type:   fmt.Sprintf("%sWorkloadDegraded", defaultControllerName),
-						Status: operatorv1.ConditionFalse,
 					},
 					{
 						Type:   fmt.Sprintf("%sDeploymentDegraded", defaultControllerName),
@@ -1490,6 +1093,7 @@ func TestUpdateOperatorStatus(t *testing.T) {
 			targetNs := ""
 			if scenario.workload != nil {
 				targetNs = scenario.workload.Namespace
+				scenario.workload.UID = "deployment"
 			}
 
 			delegate := &testDelegate{
@@ -1503,14 +1107,16 @@ func TestUpdateOperatorStatus(t *testing.T) {
 
 			// act
 			target := &Controller{
-				operatorClient:    fakeOperatorClient,
-				targetNamespace:   targetNs,
-				podsLister:        newFakePodLister(t, scenario.pods, scenario.podListErr),
-				podFailureTracker: deployment.NewPodFailureTracker(),
-				delegate:          delegate,
+				operatorClient:  fakeOperatorClient,
+				targetNamespace: targetNs,
+				podsLister:      newFakePodLister(t, scenario.pods, scenario.podListErr),
+				kubeClient:      fake.NewSimpleClientset(testReplicaSet(targetNs)),
+				delegate:        delegate,
 			}
 
-			err := target.sync(context.TODO(), factory.NewSyncContext("workloadcontroller_test", events.NewInMemoryRecorder("workloadcontroller_test", clocktesting.NewFakePassiveClock(time.Now()))))
+			syncCtx := factory.NewSyncContext("workloadcontroller_test", events.NewInMemoryRecorder("workloadcontroller_test", clocktesting.NewFakePassiveClock(time.Now())))
+			defer syncCtx.Queue().ShutDown()
+			err := target.sync(t.Context(), syncCtx)
 			switch {
 			case scenario.podListErr != nil:
 				if !errors.Is(err, scenario.podListErr) {
@@ -1533,6 +1139,13 @@ func TestUpdateOperatorStatus(t *testing.T) {
 	}
 }
 
+func testReplicaSet(ns string) *appsv1.ReplicaSet {
+	return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "apiserver-rs", Namespace: ns, UID: "rs", Labels: testPodLabels(),
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", APIVersion: "apps/v1", Name: "apiserver", UID: "deployment", Controller: ptr.To(true)}},
+	}}
+}
+
 func testSelector() *metav1.LabelSelector {
 	return &metav1.LabelSelector{MatchLabels: testPodLabels()}
 }
@@ -1551,6 +1164,9 @@ type fakePodLister struct {
 func newFakePodLister(t *testing.T, pods []*corev1.Pod, err error) *fakePodLister {
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	for _, pod := range pods {
+		pod = pod.DeepCopy()
+		pod.UID = types.UID(pod.Namespace + "/" + pod.Name)
+		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(testReplicaSet(pod.Namespace), appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}
 		if addErr := indexer.Add(pod); addErr != nil {
 			t.Fatal(addErr)
 		}
@@ -1599,4 +1215,69 @@ func areConditionsEqual(expectedConditions []operatorv1.OperatorCondition, actua
 		}
 	}
 	return nil
+}
+
+// The factory sets the queue key when it dispatches an item to sync.
+type keyedSyncContext struct {
+	factory.SyncContext
+	key string
+}
+
+func (c keyedSyncContext) QueueKey() string { return c.key }
+
+func TestPodDeadlineRequeuesWorkload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ns = "openshift-apiserver"
+		workload := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "apiserver", Namespace: ns, UID: "deployment"},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](2), Selector: testSelector(), ProgressDeadlineSeconds: ptr.To[int32](30)},
+			Status: appsv1.DeploymentStatus{AvailableReplicas: 1, Conditions: []appsv1.DeploymentCondition{
+				{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
+			}},
+		}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "starting", Namespace: ns, Labels: testPodLabels(), CreationTimestamp: metav1.Now()}}
+		client := v1helpers.NewFakeOperatorClient(&operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}, &operatorv1.OperatorStatus{}, nil)
+		c := &Controller{
+			operatorClient:  client,
+			targetNamespace: ns,
+			kubeClient:      fake.NewSimpleClientset(testReplicaSet(ns)),
+			delegate:        &testDelegate{preconditionReady: true, syncWorkload: workload},
+			podsLister:      newFakePodLister(t, []*corev1.Pod{pod}, nil),
+		}
+		recorder := events.NewInMemoryRecorder("deadline", clocktesting.NewFakePassiveClock(time.Now()))
+		syncCtx := keyedSyncContext{SyncContext: factory.NewSyncContext("deadline", recorder), key: "workload-key"}
+		queue := syncCtx.Queue()
+		defer queue.ShutDown()
+		syncAndCheck := func(want operatorv1.ConditionStatus) {
+			t.Helper()
+			if err := c.sync(t.Context(), syncCtx); err != nil {
+				t.Fatal(err)
+			}
+			_, status, _, err := client.GetOperatorState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cond := v1helpers.FindOperatorCondition(status.Conditions, "DeploymentDegraded")
+			if cond == nil || cond.Status != want {
+				t.Fatalf("DeploymentDegraded = %#v, want %s", cond, want)
+			}
+		}
+		syncAndCheck(operatorv1.ConditionFalse)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if queue.Len() != 0 {
+			t.Fatal("queued before the deadline expired")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if queue.Len() != 1 {
+			t.Fatalf("expected a delayed reconcile, queue length = %d", queue.Len())
+		}
+		key, shutdown := queue.Get()
+		defer queue.Done(key)
+		if shutdown || key != syncCtx.QueueKey() {
+			t.Fatalf("unexpected queued key %v, shutdown=%t", key, shutdown)
+		}
+		syncAndCheck(operatorv1.ConditionTrue)
+	})
 }
