@@ -17,8 +17,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -36,8 +38,10 @@ type RevisionController struct {
 	secrets []RevisionResource
 
 	operatorClient  v1helpers.OperatorClient
-	configMapGetter corev1client.ConfigMapsGetter
-	secretGetter    corev1client.SecretsGetter
+	configMapClient corev1client.ConfigMapInterface
+	secretClient    corev1client.SecretInterface
+	configMapLister corev1listers.ConfigMapNamespaceLister
+	secretLister    corev1listers.SecretNamespaceLister
 
 	revisionPrecondition   PreconditionFunc
 	revisionReadinessCheck ReadinessCheckFunc
@@ -54,7 +58,9 @@ type PreconditionFunc func(ctx context.Context) (bool, error)
 // ReadinessCheckFunc validates the assembled revision data after all resources have been copied but before the revision is marked as ready.
 type ReadinessCheckFunc func(ctx context.Context, revision int32) (bool, error)
 
-// NewRevisionController create a new revision controller.
+// NewRevisionController creates a revision controller using the supplied
+// getters. It is retained for existing callers; new static pod code should use
+// NewRevisionControllerWithClientsAndListers.
 func NewRevisionController(
 	instanceName string,
 	targetNamespace string,
@@ -64,6 +70,80 @@ func NewRevisionController(
 	operatorClient v1helpers.OperatorClient,
 	configMapGetter corev1client.ConfigMapsGetter,
 	secretGetter corev1client.SecretsGetter,
+	eventRecorder events.Recorder,
+	revisionPrecondition PreconditionFunc,
+	revisionReadinessCheck ReadinessCheckFunc,
+) factory.Controller {
+	return newRevisionController(
+		instanceName,
+		targetNamespace,
+		configMaps,
+		secrets,
+		kubeInformersForTargetNamespace,
+		operatorClient,
+		revisionResourceAccessors{
+			configMapClient: configMapGetter.ConfigMaps(targetNamespace),
+			secretClient:    secretGetter.Secrets(targetNamespace),
+		},
+		eventRecorder,
+		revisionPrecondition,
+		revisionReadinessCheck,
+	)
+}
+
+// NewRevisionControllerWithClientsAndListers creates a revision controller
+// whose cache reads and API requests are explicit. A cache miss is checked
+// against the API only to detect an informer cache inconsistency; the live
+// object is never used to continue reconciliation.
+func NewRevisionControllerWithClientsAndListers(
+	instanceName string,
+	targetNamespace string,
+	configMaps []RevisionResource,
+	secrets []RevisionResource,
+	kubeInformersForTargetNamespace informers.SharedInformerFactory,
+	operatorClient v1helpers.OperatorClient,
+	configMapClient corev1client.ConfigMapInterface,
+	configMapLister corev1listers.ConfigMapNamespaceLister,
+	secretClient corev1client.SecretInterface,
+	secretLister corev1listers.SecretNamespaceLister,
+	eventRecorder events.Recorder,
+	revisionPrecondition PreconditionFunc,
+	revisionReadinessCheck ReadinessCheckFunc,
+) factory.Controller {
+	return newRevisionController(
+		instanceName,
+		targetNamespace,
+		configMaps,
+		secrets,
+		kubeInformersForTargetNamespace,
+		operatorClient,
+		revisionResourceAccessors{
+			configMapClient: configMapClient,
+			configMapLister: configMapLister,
+			secretClient:    secretClient,
+			secretLister:    secretLister,
+		},
+		eventRecorder,
+		revisionPrecondition,
+		revisionReadinessCheck,
+	)
+}
+
+type revisionResourceAccessors struct {
+	configMapClient corev1client.ConfigMapInterface
+	configMapLister corev1listers.ConfigMapNamespaceLister
+	secretClient    corev1client.SecretInterface
+	secretLister    corev1listers.SecretNamespaceLister
+}
+
+func newRevisionController(
+	instanceName string,
+	targetNamespace string,
+	configMaps []RevisionResource,
+	secrets []RevisionResource,
+	kubeInformersForTargetNamespace informers.SharedInformerFactory,
+	operatorClient v1helpers.OperatorClient,
+	accessors revisionResourceAccessors,
 	eventRecorder events.Recorder,
 	revisionPrecondition PreconditionFunc,
 	revisionReadinessCheck ReadinessCheckFunc,
@@ -86,8 +166,10 @@ func NewRevisionController(
 		secrets:                secrets,
 
 		operatorClient:         operatorClient,
-		configMapGetter:        configMapGetter,
-		secretGetter:           secretGetter,
+		configMapClient:        accessors.configMapClient,
+		secretClient:           accessors.secretClient,
+		configMapLister:        accessors.configMapLister,
+		secretLister:           accessors.secretLister,
 		revisionPrecondition:   revisionPrecondition,
 		revisionReadinessCheck: revisionReadinessCheck,
 	}
@@ -107,10 +189,90 @@ func NewRevisionController(
 		)
 }
 
+func (c RevisionController) getConfigMap(ctx context.Context, name string) (*corev1.ConfigMap, error) {
+	if c.configMapLister == nil {
+		return c.configMapClient.Get(ctx, name, metav1.GetOptions{})
+	}
+
+	configMap, err := c.configMapLister.Get(name)
+	if !apierrors.IsNotFound(err) {
+		return configMap, err
+	}
+
+	_, liveErr := c.configMapClient.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case liveErr == nil:
+		return nil, fmt.Errorf("configmap %s/%s exists in the API but is missing from the informer cache", c.targetNamespace, name)
+	case apierrors.IsNotFound(liveErr):
+		return nil, err
+	default:
+		return nil, fmt.Errorf("unable to verify informer cache miss for configmap %s/%s: %w", c.targetNamespace, name, liveErr)
+	}
+}
+
+func (c RevisionController) getSecret(ctx context.Context, name string) (*corev1.Secret, error) {
+	if c.secretLister == nil {
+		return c.secretClient.Get(ctx, name, metav1.GetOptions{})
+	}
+
+	secret, err := c.secretLister.Get(name)
+	if !apierrors.IsNotFound(err) {
+		return secret, err
+	}
+
+	_, liveErr := c.secretClient.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case liveErr == nil:
+		return nil, fmt.Errorf("secret %s/%s exists in the API but is missing from the informer cache", c.targetNamespace, name)
+	case apierrors.IsNotFound(liveErr):
+		return nil, err
+	default:
+		return nil, fmt.Errorf("unable to verify informer cache miss for secret %s/%s: %w", c.targetNamespace, name, liveErr)
+	}
+}
+
+func (c RevisionController) listConfigMaps(ctx context.Context) ([]*corev1.ConfigMap, error) {
+	if c.configMapLister != nil {
+		return c.configMapLister.List(labels.Everything())
+	}
+
+	list, err := c.configMapClient.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	configMaps := make([]*corev1.ConfigMap, len(list.Items))
+	for i := range list.Items {
+		configMaps[i] = &list.Items[i]
+	}
+	return configMaps, nil
+}
+
+// resourceapply's sync helpers accept a namespace getter, while the revision
+// controller deliberately stores clients already scoped to targetNamespace.
+// These adapters expose only that bound client and contain no lister behavior.
+type fixedConfigMapsGetter struct {
+	client corev1client.ConfigMapInterface
+}
+
+func (g fixedConfigMapsGetter) ConfigMaps(string) corev1client.ConfigMapInterface {
+	return g.client
+}
+
+type fixedSecretsGetter struct {
+	client corev1client.SecretInterface
+}
+
+func (g fixedSecretsGetter) Secrets(string) corev1client.SecretInterface {
+	return g.client
+}
+
 // createRevisionIfNeeded takes care of creating content for the static pods to use.
 // returns whether or not requeue and if an error happened when updating status. Normally it updates status itself.
 func (c RevisionController) createRevisionIfNeeded(ctx context.Context, recorder events.Recorder, currentLastAvailableRevision int32) error {
-	isLatestRevisionCurrent, requiredIsNotFound, reason := c.isLatestRevisionCurrent(ctx, currentLastAvailableRevision)
+	isLatestRevisionCurrent, requiredIsNotFound, reason, err := c.isLatestRevisionCurrent(ctx, currentLastAvailableRevision)
+	if err != nil {
+		return err
+	}
 
 	// check to make sure that the latestRevision has the exact content we expect.  No mutation here, so we start creating the next Revision only when it is required
 	if isLatestRevisionCurrent {
@@ -120,7 +282,6 @@ func (c RevisionController) createRevisionIfNeeded(ctx context.Context, recorder
 
 	nextRevision := currentLastAvailableRevision + 1
 	var createdNewRevision bool
-	var err error
 	// check to make sure no new revision is created when a required object is missing
 	if requiredIsNotFound {
 		err = fmt.Errorf("%v", reason)
@@ -154,20 +315,28 @@ func nameFor(name string, revision int32) string {
 	return fmt.Sprintf("%s-%d", name, revision)
 }
 
-// isLatestRevisionCurrent returns whether the latest revision is up to date and an optional reason
-func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, revision int32) (bool, bool, string) {
+// isLatestRevisionCurrent returns whether the latest revision is up to date and an optional reason.
+// Read errors other than NotFound are returned to stop reconciliation rather than
+// interpreting an incomplete cache as a change that needs a new revision.
+func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, revision int32) (bool, bool, string, error) {
 	configChanges := []string{}
 	for _, cm := range c.configMaps {
 		requiredData := map[string]string{}
 		existingData := map[string]string{}
 
-		required, err := c.configMapGetter.ConfigMaps(c.targetNamespace).Get(ctx, cm.Name, metav1.GetOptions{})
+		required, err := c.getConfigMap(ctx, cm.Name)
 		if apierrors.IsNotFound(err) && !cm.Optional {
-			return false, true, err.Error()
+			return false, true, err.Error(), nil
 		}
-		existing, err := c.configMapGetter.ConfigMaps(c.targetNamespace).Get(ctx, nameFor(cm.Name, revision), metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", fmt.Errorf("failed to read configmap/%s: %w", cm.Name, err)
+		}
+		existing, err := c.getConfigMap(ctx, nameFor(cm.Name, revision))
 		if apierrors.IsNotFound(err) && !cm.Optional {
-			return false, false, err.Error()
+			return false, false, err.Error(), nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", fmt.Errorf("failed to read revision configmap/%s: %w", nameFor(cm.Name, revision), err)
 		}
 		if required != nil {
 			requiredData = required.Data
@@ -198,13 +367,19 @@ func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, revisio
 		requiredData := map[string][]byte{}
 		existingData := map[string][]byte{}
 
-		required, err := c.secretGetter.Secrets(c.targetNamespace).Get(ctx, s.Name, metav1.GetOptions{})
+		required, err := c.getSecret(ctx, s.Name)
 		if apierrors.IsNotFound(err) && !s.Optional {
-			return false, true, err.Error()
+			return false, true, err.Error(), nil
 		}
-		existing, err := c.secretGetter.Secrets(c.targetNamespace).Get(ctx, nameFor(s.Name, revision), metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", fmt.Errorf("failed to read secret/%s: %w", s.Name, err)
+		}
+		existing, err := c.getSecret(ctx, nameFor(s.Name, revision))
 		if apierrors.IsNotFound(err) && !s.Optional {
-			return false, false, err.Error()
+			return false, false, err.Error(), nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, false, "", fmt.Errorf("failed to read revision secret/%s: %w", nameFor(s.Name, revision), err)
 		}
 		if required != nil {
 			requiredData = required.Data
@@ -231,14 +406,17 @@ func (c RevisionController) isLatestRevisionCurrent(ctx context.Context, revisio
 	}
 
 	if len(secretChanges) > 0 || len(configChanges) > 0 {
-		return false, false, strings.Join(append(secretChanges, configChanges...), ",")
+		return false, false, strings.Join(append(secretChanges, configChanges...), ","), nil
 	}
 
-	return true, false, ""
+	return true, false, "", nil
 }
 
 // returns true if we created a revision
 func (c RevisionController) createNewRevision(ctx context.Context, recorder events.Recorder, revision int32, reason string) (bool, error) {
+	configMapsClient := fixedConfigMapsGetter{client: c.configMapClient}
+	secretsClient := fixedSecretsGetter{client: c.secretClient}
+
 	// Create a new InProgress status configmap
 	desiredStatusConfigMap := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -256,11 +434,11 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 			"reason":   reason,
 		},
 	}
-	createdStatus, err := c.configMapGetter.ConfigMaps(desiredStatusConfigMap.Namespace).Create(ctx, desiredStatusConfigMap, metav1.CreateOptions{})
+	createdStatus, err := c.configMapClient.Create(ctx, desiredStatusConfigMap, metav1.CreateOptions{})
 	switch {
 	case apierrors.IsAlreadyExists(err):
-		// take a live GET here to get current status to check the annotation
-		createdStatus, err = c.configMapGetter.ConfigMaps(desiredStatusConfigMap.Namespace).Get(ctx, desiredStatusConfigMap.Name, metav1.GetOptions{})
+		// Read the existing status directly from the API to check its annotation.
+		createdStatus, err = c.configMapClient.Get(ctx, desiredStatusConfigMap.Name, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
@@ -284,7 +462,7 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 	for _, cm := range c.configMaps {
 		obj, _, err := resourceapply.SyncConfigMapWithLabels(
 			ctx,
-			c.configMapGetter,
+			configMapsClient,
 			recorder,
 			c.targetNamespace,
 			cm.Name,
@@ -303,7 +481,7 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 	for _, s := range c.secrets {
 		obj, _, err := resourceapply.SyncSecretWithLabels(
 			ctx,
-			c.secretGetter,
+			secretsClient,
 			recorder,
 			c.targetNamespace,
 			s.Name,
@@ -343,7 +521,7 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 	}
 	createdStatus.Annotations["operator.openshift.io/revision-ready"] = "true"
 	createdStatus.Labels["operator.openshift.io/controller-instance-name"] = c.controllerInstanceName
-	if _, err := c.configMapGetter.ConfigMaps(createdStatus.Namespace).Update(ctx, createdStatus, metav1.UpdateOptions{}); err != nil {
+	if _, err := c.configMapClient.Update(ctx, createdStatus, metav1.UpdateOptions{}); err != nil {
 		return false, err
 	}
 
@@ -353,13 +531,12 @@ func (c RevisionController) createNewRevision(ctx context.Context, recorder even
 // getLatestAvailableRevision returns the latest known revision to the operator
 // This is determined by checking revision status configmaps.
 func (c RevisionController) getLatestAvailableRevision(ctx context.Context) (int32, error) {
-	// this appears to use a cached getter.  I conceded that past-David should have explicitly used Listers
-	configMaps, err := c.configMapGetter.ConfigMaps(c.targetNamespace).List(ctx, metav1.ListOptions{})
+	configMaps, err := c.listConfigMaps(ctx)
 	if err != nil {
 		return 0, err
 	}
 	var latestRevision int32
-	for _, configMap := range configMaps.Items {
+	for _, configMap := range configMaps {
 		if !strings.HasPrefix(configMap.Name, "revision-status-") {
 			// if it's not a revision status configmap, skip
 			continue
