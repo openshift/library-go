@@ -59,7 +59,7 @@ func NewAPIServiceController(
 	c := &APIServiceController{
 		controllerInstanceName: factory.ControllerInstanceName(instanceName, "APIService"),
 		preconditionsForEnabledAPIServices: preconditionsForEnabledAPIServices(
-			kubeInformersForNamespaces.InformersFor(targetNamespace).Core().V1().Endpoints().Lister(),
+			kubeInformersForNamespaces.InformersFor(targetNamespace).Discovery().V1().EndpointSlices().Lister(),
 			kubeInformersForNamespaces.InformersFor(metav1.NamespaceSystem).Core().V1().ConfigMaps().Lister(),
 		),
 		getAPIServicesToManageFn: getAPIServicesToManageFunc,
@@ -73,7 +73,7 @@ func NewAPIServiceController(
 	return factory.New().WithSync(c.sync).WithControllerInstanceName(c.controllerInstanceName).ResyncEvery(1*time.Minute).WithInformers(
 		append(informers,
 			kubeInformersForNamespaces.InformersFor(targetNamespace).Core().V1().Services().Informer(),
-			kubeInformersForNamespaces.InformersFor(targetNamespace).Core().V1().Endpoints().Informer(),
+			kubeInformersForNamespaces.InformersFor(targetNamespace).Discovery().V1().EndpointSlices().Informer(),
 			kubeInformersForNamespaces.InformersFor(metav1.NamespaceSystem).Core().V1().ConfigMaps().Informer(),
 			apiregistrationInformers.Apiregistration().V1().APIServices().Informer(),
 		)...,
