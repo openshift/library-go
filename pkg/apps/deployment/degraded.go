@@ -1,0 +1,241 @@
+package deployment
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	appsclient "k8s.io/client-go/kubernetes/typed/apps/v1"
+	corev1listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/utils/ptr"
+
+	operatorv1 "github.com/openshift/api/operator/v1"
+)
+
+// PodFailureTracker follows readiness across reconciliations of a single deployment.
+// Its zero value is ready to use. A process restart loses the history of brief recoveries.
+type PodFailureTracker struct {
+	lock sync.Mutex
+	pods map[types.UID]podUnhealthyStreak
+}
+
+type podUnhealthyStreak struct {
+	since time.Time
+	// earliestReady is the start of the last observed Ready interval, or the
+	// last NotReady observation if we missed the transition to Ready.
+	earliestReady time.Time
+}
+
+// DegradedCondition reports native rollout timeouts and replica failures. After a
+// completed rollout it also reports zero availability immediately, or partial
+// availability when an owned pod's unhealthy streak exceeds the progress deadline.
+// During an active rollout, zero availability alone is reported by the Available condition.
+//
+// A positive duration requests another evaluation when a deadline expires. If
+// listing pods or ReplicaSets fails, the caller should also surface the error.
+func (t *PodFailureTracker) DegradedCondition(ctx context.Context, deployment *appsv1.Deployment, podsLister corev1listers.PodLister, replicaSets appsclient.ReplicaSetsGetter, now time.Time) (operatorv1.OperatorCondition, time.Duration, error) {
+	if message, timedOut := HasDeploymentTimedOutProgressing(deployment.Status); timedOut {
+		return operatorv1.OperatorCondition{
+			Type:    operatorv1.OperatorStatusTypeDegraded,
+			Status:  operatorv1.ConditionTrue,
+			Reason:  "ProgressDeadlineExceeded",
+			Message: fmt.Sprintf("deployment/%s.%s has timed out progressing: %s", deployment.Name, deployment.Namespace, message),
+		}, 0, nil
+	}
+
+	missing := deployment.Status.AvailableReplicas < ptr.Deref(deployment.Spec.Replicas, 1)
+	if missing {
+		for _, cond := range deployment.Status.Conditions {
+			if cond.Type == appsv1.DeploymentReplicaFailure && cond.Status == corev1.ConditionTrue {
+				return operatorv1.OperatorCondition{
+					Type:    operatorv1.OperatorStatusTypeDegraded,
+					Status:  operatorv1.ConditionTrue,
+					Reason:  cond.Reason,
+					Message: cond.Message,
+				}, 0, nil
+			}
+		}
+	}
+
+	if !HasDeploymentProgressed(deployment.Status) {
+		return degradedAsExpected(), 0, nil
+	}
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	// A brief recovery can restore full availability. Keep observing tracked
+	// pods so that their next readiness loss uses the actual recovery time.
+	if !missing && len(t.pods) == 0 {
+		return degradedAsExpected(), 0, nil
+	}
+	pods, err := listDeploymentPods(ctx, deployment, podsLister, replicaSets)
+	if err != nil {
+		if missing && deployment.Status.AvailableReplicas == 0 {
+			return degradedUnavailablePod(deployment, nil), 0, err
+		}
+		return degradedAsExpected(), 0, err
+	}
+	failing, recheck := t.evaluatePods(deployment, pods, now)
+	if !missing {
+		return degradedAsExpected(), 0, nil
+	}
+	if deployment.Status.AvailableReplicas == 0 || failing {
+		messages := podContainersStatus(pods)
+		if len(pods) == 0 {
+			messages = []string{"no active pods owned by this deployment"}
+		}
+		return degradedUnavailablePod(deployment, messages), recheck, nil
+	}
+	return degradedAsExpected(), recheck, nil
+}
+
+func degradedUnavailablePod(deployment *appsv1.Deployment, containerMessages []string) operatorv1.OperatorCondition {
+	var failureDescription string
+	if len(containerMessages) > 0 {
+		failureDescription = " (" + strings.Join(containerMessages, ", ") + ")"
+	}
+
+	desiredReplicas := ptr.Deref(deployment.Spec.Replicas, 1)
+	numUnavailable := desiredReplicas - deployment.Status.AvailableReplicas
+	return operatorv1.OperatorCondition{
+		Type:    operatorv1.OperatorStatusTypeDegraded,
+		Status:  operatorv1.ConditionTrue,
+		Reason:  "UnavailablePod",
+		Message: fmt.Sprintf("%d of %d requested instances are unavailable for %s.%s%s", numUnavailable, desiredReplicas, deployment.Name, deployment.Namespace, failureDescription),
+	}
+}
+
+func degradedAsExpected() operatorv1.OperatorCondition {
+	return operatorv1.OperatorCondition{
+		Type:   operatorv1.OperatorStatusTypeDegraded,
+		Status: operatorv1.ConditionFalse,
+		Reason: "AsExpected",
+	}
+}
+
+// listDeploymentPods returns active pods claimed by this deployment's ReplicaSets.
+// A Job or another deployment in the same namespace can use the same pod labels.
+func listDeploymentPods(ctx context.Context, deployment *appsv1.Deployment, podsLister corev1listers.PodLister, replicaSets appsclient.ReplicaSetsGetter) ([]*corev1.Pod, error) {
+	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	pods, err := podsLister.Pods(deployment.Namespace).List(selector)
+	if err != nil || len(pods) == 0 {
+		return nil, err
+	}
+	rsList, err := replicaSets.ReplicaSets(deployment.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return nil, fmt.Errorf("list ReplicaSets for deployment %s/%s: %w", deployment.Namespace, deployment.Name, err)
+	}
+	owned := sets.New[types.UID]()
+	for i := range rsList.Items {
+		rs := &rsList.Items[i]
+		if metav1.IsControlledBy(rs, deployment) {
+			owned.Insert(rs.UID)
+		}
+	}
+	var active []*corev1.Pod
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if owner := metav1.GetControllerOfNoCopy(pod); owner != nil && owned.Has(owner.UID) {
+			active = append(active, pod)
+		}
+	}
+	// Keep the status message stable across informer list orderings.
+	sort.Slice(active, func(i, j int) bool { return active[i].Name < active[j].Name })
+	return active, nil
+}
+
+// Deadlines are exclusive, so schedule the check just after the boundary.
+const recheckMargin = time.Second
+
+func (t *PodFailureTracker) evaluatePods(deployment *appsv1.Deployment, pods []*corev1.Pod, now time.Time) (failing bool, recheck time.Duration) {
+	deadline := time.Duration(ptr.Deref(deployment.Spec.ProgressDeadlineSeconds, 600)) * time.Second
+	minReady := time.Duration(deployment.Spec.MinReadySeconds) * time.Second
+	next := make(map[types.UID]podUnhealthyStreak)
+	for _, pod := range pods {
+		streak := t.pods[pod.UID]
+		podFailing, after := streak.observe(pod, now, deadline, minReady)
+		if !streak.since.IsZero() {
+			next[pod.UID] = streak
+		}
+		failing = failing || podFailing
+		if after > 0 && (recheck == 0 || after < recheck) {
+			recheck = after
+		}
+	}
+	t.pods = next
+	return failing, recheck
+}
+
+func (s *podUnhealthyStreak) observe(pod *corev1.Pod, now time.Time, deadline, minReady time.Duration) (bool, time.Duration) {
+	ready := findPodReadyCondition(pod)
+	if ready == nil || ready.Status != corev1.ConditionTrue {
+		transition := pod.CreationTimestamp.Time
+		if ready != nil && ready.LastTransitionTime.After(transition) {
+			transition = ready.LastTransitionTime.Time
+		}
+		// With no observed Ready transition, the gap between NotReady
+		// observations bounds how long a recovery could have lasted.
+		if s.since.IsZero() || transition.Sub(s.earliestReady) >= deadline || transition.Before(s.since) {
+			s.since = transition
+		}
+		s.earliestReady = now
+		return s.atDeadline(now, deadline)
+	}
+
+	if s.since.IsZero() {
+		// Even an old pod can recover from a single missed readiness probe.
+		return false, 0
+	}
+	// Informer updates can coalesce. If an entire stable interval could have
+	// elapsed before this new Ready transition, give the pod a fresh start.
+	readySince := ready.LastTransitionTime.Time
+	readyFor := now.Sub(readySince)
+	if readyFor >= deadline || readySince.Sub(s.earliestReady) >= deadline {
+		*s = podUnhealthyStreak{}
+		return false, 0
+	}
+	s.earliestReady = readySince
+	if readyFor >= minReady {
+		return false, 0
+	}
+	// The streak can cross its deadline or the pod can become available,
+	// whichever happens first. Neither transition requires a pod event.
+	failing, after := s.atDeadline(now, deadline)
+	untilAvailable := minReady - readyFor
+	if failing {
+		return true, untilAvailable
+	}
+	if after >= untilAvailable {
+		return false, 0
+	}
+	return false, after
+}
+
+func (s *podUnhealthyStreak) atDeadline(now time.Time, deadline time.Duration) (bool, time.Duration) {
+	remaining := s.since.Add(deadline).Sub(now)
+	if remaining < 0 {
+		return true, 0
+	}
+	return false, remaining + recheckMargin
+}
+
+func findPodReadyCondition(pod *corev1.Pod) *corev1.PodCondition {
+	for i := range pod.Status.Conditions {
+		if pod.Status.Conditions[i].Type == corev1.PodReady {
+			return &pod.Status.Conditions[i]
+		}
+	}
+	return nil
+}

@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"fmt"
+	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -12,10 +13,19 @@ import (
 // PodContainersStatus return detailed information about deployment pods and the containers status in human readable format.
 // This can be used for cluster operator condition messages or logging.
 func PodContainersStatus(deployment *appsv1.Deployment, podClient corelistersv1.PodLister) ([]string, error) {
-	deploymentPods, err := podClient.Pods(deployment.Namespace).List(labels.SelectorFromSet(deployment.Spec.Template.Labels))
+	selector := labels.SelectorFromSet(deployment.Spec.Template.Labels)
+	deploymentPods, err := podClient.Pods(deployment.Namespace).List(selector)
 	if err != nil {
 		return nil, err
 	}
+	if len(deploymentPods) == 0 {
+		return []string{fmt.Sprintf("no pods found with labels %q", selector.String())}, nil
+	}
+	return podContainersStatus(deploymentPods), nil
+}
+
+// podContainersStatus implements PodContainersStatus for already listed pods.
+func podContainersStatus(deploymentPods []*corev1.Pod) []string {
 	containerStates := []string{}
 
 	for i := range deploymentPods {
@@ -24,7 +34,7 @@ func PodContainersStatus(deployment *appsv1.Deployment, podClient corelistersv1.
 		restartCount := 0
 		notReadyCount := 0
 
-		for _, c := range append(deploymentPods[i].Status.ContainerStatuses, deploymentPods[i].Status.InitContainerStatuses...) {
+		for _, c := range slices.Concat(deploymentPods[i].Status.ContainerStatuses, deploymentPods[i].Status.InitContainerStatuses) {
 			if c.Ready {
 				continue
 			}
@@ -66,10 +76,7 @@ func PodContainersStatus(deployment *appsv1.Deployment, podClient corelistersv1.
 		}
 	}
 
-	if len(deploymentPods) == 0 {
-		containerStates = append(containerStates, fmt.Sprintf("no pods found with labels %q", labels.SelectorFromSet(deployment.Spec.Template.Labels).String()))
-	}
-	return containerStates, nil
+	return containerStates
 }
 
 func containerPlural(c int, crashloop bool) string {
