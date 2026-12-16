@@ -40,12 +40,12 @@ type Config struct {
 	tlsCipherSuites    []uint16
 }
 
-// WithServerName sets the server name used to verify the server certificate and sent
-// as SNI, instead of the host from the request URL. An empty name restores the default
-// behavior. It may be supplied multiple times; the last one wins.
+// WithServerName sets the name used for TLS certificate verification and, for
+// DNS names, SNI. An empty name lets net/http use each TLS peer's hostname.
+// If supplied multiple times, the last value wins.
 //
-// The name applies to every connection the transport makes. When a proxy is used for
-// HTTPS requests it only affects the TLS handshake with the origin server.
+// For an HTTPS request through an HTTPS proxy, net/http uses a non-empty
+// override for both the proxy and the origin TLS handshakes.
 func WithServerName(serverName string) Option {
 	return func(config *Config) error {
 		config.serverName = serverName
