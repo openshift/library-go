@@ -50,31 +50,42 @@ type KeySpec struct {
 	ECDSACurve ECDSACurve
 }
 
+// spec validates s and returns the security level of the keys it describes.
+// It is the single source of truth for both Validate and SecurityLevel: a
+// spec that Validate accepts always has a level, and no level is computed
+// for an invalid spec. The error is the one Validate reports.
+func (s KeySpec) spec() (SecurityLevel, error) {
+	switch s.Algorithm {
+	case RSAKeyAlgorithm:
+		if s.RSABits < MinRSAKeySize {
+			return SecurityLevel{}, fmt.Errorf("invalid RSA key size %d: must be at least %d bits", s.RSABits, MinRSAKeySize)
+		}
+		if s.ECDSACurve != "" {
+			return SecurityLevel{}, fmt.Errorf("RSA key spec must not set an ECDSA curve")
+		}
+		return SecurityLevel{ClassicalBits: rsaSecurityBits(s.RSABits)}, nil
+	case ECDSAKeyAlgorithm:
+		bits, err := ecdsaCurveBits(s.ECDSACurve)
+		if err != nil {
+			return SecurityLevel{}, fmt.Errorf("invalid ECDSA key spec: %w", err)
+		}
+		if s.RSABits != 0 {
+			return SecurityLevel{}, fmt.Errorf("ECDSA key spec must not set RSA bits")
+		}
+		return SecurityLevel{ClassicalBits: bits}, nil
+	case "":
+		return SecurityLevel{}, fmt.Errorf("key algorithm is required")
+	default:
+		return SecurityLevel{}, fmt.Errorf("unknown key algorithm: %q", s.Algorithm)
+	}
+}
+
 // Validate reports whether s describes a supported key: the algorithm is set
 // and known, only the field for that algorithm is set, the RSA size is at or
 // above MinRSAKeySize, and the ECDSA curve is supported.
 func (s KeySpec) Validate() error {
-	switch s.Algorithm {
-	case RSAKeyAlgorithm:
-		if s.RSABits < MinRSAKeySize {
-			return fmt.Errorf("invalid RSA key size %d: must be at least %d bits", s.RSABits, MinRSAKeySize)
-		}
-		if s.ECDSACurve != "" {
-			return fmt.Errorf("RSA key spec must not set an ECDSA curve")
-		}
-	case ECDSAKeyAlgorithm:
-		if _, err := ellipticCurveFor(s.ECDSACurve); err != nil {
-			return fmt.Errorf("invalid ECDSA key spec: %w", err)
-		}
-		if s.RSABits != 0 {
-			return fmt.Errorf("ECDSA key spec must not set RSA bits")
-		}
-	case "":
-		return fmt.Errorf("key algorithm is required")
-	default:
-		return fmt.Errorf("unknown key algorithm: %q", s.Algorithm)
-	}
-	return nil
+	_, err := s.spec()
+	return err
 }
 
 // KeyPairGenerator validates s and returns a generator producing keys that
@@ -89,6 +100,8 @@ func (s KeySpec) KeyPairGenerator() (KeyPairGenerator, error) {
 
 // SecurityLevel returns the estimated cryptographic strength of the keys s
 // describes if Validate accepts s, and the zero SecurityLevel otherwise.
+// Validate and SecurityLevel share a single implementation, so a spec that
+// validates always has a level.
 //
 // The zero level compares weaker than the level of every valid spec, so
 // strength comparisons such as StrongerKeySpec rank invalid specs (the zero
@@ -98,16 +111,11 @@ func (s KeySpec) KeyPairGenerator() (KeyPairGenerator, error) {
 // invalid spec gets the zero level even when its parameters have a
 // published strength.
 func (s KeySpec) SecurityLevel() SecurityLevel {
-	if s.Validate() != nil {
+	level, err := s.spec()
+	if err != nil {
 		return SecurityLevel{}
 	}
-	switch s.Algorithm {
-	case RSAKeyAlgorithm:
-		return SecurityLevel{ClassicalBits: rsaSecurityBits(s.RSABits)}
-	case ECDSAKeyAlgorithm:
-		return SecurityLevel{ClassicalBits: ecdsaCurveBits(s.ECDSACurve)}
-	}
-	return SecurityLevel{}
+	return level
 }
 
 // String returns a human-readable description of s, for example "RSA 3072"

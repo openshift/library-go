@@ -17,32 +17,35 @@ const (
 	P521 ECDSACurve = "P521"
 )
 
+// ecdsaCurves is the single source of truth for the supported ECDSA curves:
+// the standard-library curve used for generation, and the security strength
+// of ECDSA on the curve as given by NIST SP 800-57 Part 1 Rev. 5 Table 2 for
+// the curve's order size. A curve added here is available to both
+// ellipticCurveFor and ecdsaCurveBits.
+var ecdsaCurves = map[ECDSACurve]struct {
+	curve elliptic.Curve
+	bits  int
+}{
+	P256: {elliptic.P256(), 128},
+	P384: {elliptic.P384(), 192},
+	P521: {elliptic.P521(), 256},
+}
+
 // ellipticCurveFor returns the standard-library curve for a named ECDSA curve.
 func ellipticCurveFor(curve ECDSACurve) (elliptic.Curve, error) {
-	switch curve {
-	case P256:
-		return elliptic.P256(), nil
-	case P384:
-		return elliptic.P384(), nil
-	case P521:
-		return elliptic.P521(), nil
-	default:
+	info, ok := ecdsaCurves[curve]
+	if !ok {
 		return nil, fmt.Errorf("unsupported ECDSA curve: %q", curve)
 	}
+	return info.curve, nil
 }
 
 // ecdsaCurveBits returns the security strength of ECDSA on curve, as given
-// by NIST SP 800-57 Part 1 Rev. 5 Table 2 for the curve's order size. An
-// unknown curve has strength 0.
-func ecdsaCurveBits(curve ECDSACurve) int {
-	switch curve {
-	case P256:
-		return 128
-	case P384:
-		return 192
-	case P521:
-		return 256
-	default:
-		return 0
+// by NIST SP 800-57 Part 1 Rev. 5 Table 2 for the curve's order size.
+func ecdsaCurveBits(curve ECDSACurve) (int, error) {
+	info, ok := ecdsaCurves[curve]
+	if !ok {
+		return 0, fmt.Errorf("unsupported ECDSA curve: %q", curve)
 	}
+	return info.bits, nil
 }
