@@ -10,8 +10,9 @@ import (
 // ResolvedKeyConfig holds the resolved configuration for a named key
 // generated outside of any certificate.
 type ResolvedKeyConfig struct {
-	// Key is the resolved key pair generator.
-	Key crypto.KeyPairGenerator
+	// Key is the resolved key specification. Obtain the generator for it
+	// with Key.KeyPairGenerator at the point where a key is generated.
+	Key crypto.KeySpec
 }
 
 // ResolveKeyConfig returns the resolved configuration for the named key
@@ -42,11 +43,11 @@ func ResolveKeyConfig(keys configv1alpha1.PKIKeyPolicy, name string) (cfg Resolv
 	if entry.Key.Algorithm == "" {
 		return ResolvedKeyConfig{}, false, fmt.Errorf("resolving key %q: keys.namedKeys[%q].key.algorithm is required", name, name)
 	}
-	g, err := KeyPairGeneratorFromAPI(entry.Key)
+	spec, err := KeySpecFromAPI(entry.Key)
 	if err != nil {
 		return ResolvedKeyConfig{}, false, fmt.Errorf("resolving key %q: %w", name, err)
 	}
-	return ResolvedKeyConfig{Key: g}, true, nil
+	return ResolvedKeyConfig{Key: spec}, true, nil
 }
 
 // findNamedKeyConfig returns the first namedKeys entry whose name matches

@@ -723,17 +723,17 @@ func TestClientRotation_NewCertificate_WithKeyPairGenerator(t *testing.T) {
 		},
 		{
 			name:    "RSA-4096",
-			keyGen:  mustRSA(4096),
+			keyGen:  mustGenerator(rsaKeySpec(4096)),
 			wantAlg: x509.RSA,
 		},
 		{
 			name:    "ECDSA-P256",
-			keyGen:  mustECDSA(crypto.P256),
+			keyGen:  mustGenerator(ecdsaKeySpec(crypto.P256)),
 			wantAlg: x509.ECDSA,
 		},
 		{
 			name:    "ECDSA-P384",
-			keyGen:  mustECDSA(crypto.P384),
+			keyGen:  mustGenerator(ecdsaKeySpec(crypto.P384)),
 			wantAlg: x509.ECDSA,
 		},
 	}
@@ -776,17 +776,17 @@ func TestServingRotation_NewCertificate_WithKeyPairGenerator(t *testing.T) {
 		},
 		{
 			name:    "RSA-4096",
-			keyGen:  mustRSA(4096),
+			keyGen:  mustGenerator(rsaKeySpec(4096)),
 			wantAlg: x509.RSA,
 		},
 		{
 			name:    "ECDSA-P256",
-			keyGen:  mustECDSA(crypto.P256),
+			keyGen:  mustGenerator(ecdsaKeySpec(crypto.P256)),
 			wantAlg: x509.ECDSA,
 		},
 		{
 			name:    "ECDSA-P384",
-			keyGen:  mustECDSA(crypto.P384),
+			keyGen:  mustGenerator(ecdsaKeySpec(crypto.P384)),
 			wantAlg: x509.ECDSA,
 		},
 	}
@@ -834,7 +834,7 @@ func TestPeerRotation_NewCertificate_WithKeyPairGenerator(t *testing.T) {
 		},
 		{
 			name:      "ECDSA keyGen with UserInfo",
-			keyGen:    mustECDSA(crypto.P256),
+			keyGen:    mustGenerator(ecdsaKeySpec(crypto.P256)),
 			userInfo:  &user.DefaultInfo{Name: "peer-user", Groups: []string{"peer-group"}},
 			hostnames: []string{"localhost", "127.0.0.1"},
 			wantAlg:   x509.ECDSA,
@@ -848,7 +848,7 @@ func TestPeerRotation_NewCertificate_WithKeyPairGenerator(t *testing.T) {
 		},
 		{
 			name:      "nil UserInfo with keyGen errors",
-			keyGen:    mustECDSA(crypto.P256),
+			keyGen:    mustGenerator(ecdsaKeySpec(crypto.P256)),
 			userInfo:  nil,
 			hostnames: []string{"localhost"},
 			wantErr:   "requires UserInfo",
@@ -936,17 +936,17 @@ func TestSignerRotation_NewCertificate_WithKeyPairGenerator(t *testing.T) {
 		},
 		{
 			name:    "RSA-4096",
-			keyGen:  mustRSA(4096),
+			keyGen:  mustGenerator(rsaKeySpec(4096)),
 			wantAlg: x509.RSA,
 		},
 		{
 			name:    "ECDSA-P256",
-			keyGen:  mustECDSA(crypto.P256),
+			keyGen:  mustGenerator(ecdsaKeySpec(crypto.P256)),
 			wantAlg: x509.ECDSA,
 		},
 		{
 			name:    "ECDSA-P384",
-			keyGen:  mustECDSA(crypto.P384),
+			keyGen:  mustGenerator(ecdsaKeySpec(crypto.P384)),
 			wantAlg: x509.ECDSA,
 		},
 	}
@@ -1005,32 +1005,32 @@ func TestSetTargetCertKeyPairSecret_CertificateTypeWiring(t *testing.T) {
 		certCreator       TargetCertCreator
 		certName          string
 		namedCertificates []configv1alpha1.PKINamedCertificateConfig
-		want              crypto.KeyPairGenerator
+		want              crypto.KeySpec
 	}{
 		{
 			name:        "serving rotation resolves the server override",
 			certCreator: &ServingRotation{Hostnames: hostnames},
 			certName:    "openshift.io/test.target",
-			want:        mustECDSA(crypto.P384),
+			want:        ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name:        "client rotation resolves the client override",
 			certCreator: &ClientRotation{UserInfo: &user.DefaultInfo{Name: "test-user"}},
 			certName:    "openshift.io/test.target",
-			want:        mustRSA(3072),
+			want:        rsaKeySpec(3072),
 		},
 		{
 			name:        "signer rotation resolves the CA override",
 			certCreator: &SignerRotation{SignerName: "lower-signer"},
 			certName:    "openshift.io/test.target",
-			want:        mustECDSA(crypto.P521),
+			want:        ecdsaKeySpec(crypto.P521),
 		},
 		{
 			// P-384 (192 bits) is stronger than RSA-3072 (128 bits).
 			name:        "peer rotation resolves the stronger of server and client",
 			certCreator: &PeerRotation{Hostnames: hostnames, UserInfo: &user.DefaultInfo{Name: "test-user"}},
 			certName:    "openshift.io/test.target",
-			want:        mustECDSA(crypto.P384),
+			want:        ecdsaKeySpec(crypto.P384),
 		},
 		{
 			// Explicit beats derived: a matching named override wins even
@@ -1039,7 +1039,7 @@ func TestSetTargetCertKeyPairSecret_CertificateTypeWiring(t *testing.T) {
 			certCreator:       &PeerRotation{Hostnames: hostnames, UserInfo: &user.DefaultInfo{Name: "test-user"}},
 			certName:          "openshift.io/test.peer",
 			namedCertificates: []configv1alpha1.PKINamedCertificateConfig{namedCertificate("openshift.io/test.peer", rsaKey(2048))},
-			want:              mustRSA(2048),
+			want:              rsaKeySpec(2048),
 		},
 	}
 	for _, tc := range testCases {
@@ -1085,14 +1085,14 @@ func TestSetTargetCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 		name     string
 		provider pki.ConfigProvider
 		certName string
-		want     crypto.KeyPairGenerator
+		want     crypto.KeySpec
 		wantErr  bool
 	}{
 		{
 			name:     "server certificate uses defaults",
 			provider: staticProvider(testCertificatePolicy()),
 			certName: "openshift.io/test.target",
-			want:     mustECDSA(crypto.P256),
+			want:     ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "RSA server override",
@@ -1101,7 +1101,7 @@ func TestSetTargetCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				ServerCertificates: configv1alpha1.PKICertificateConfig{Key: rsaKey(3072)},
 			}),
 			certName: "openshift.io/test.target",
-			want:     mustRSA(3072),
+			want:     rsaKeySpec(3072),
 		},
 		{
 			name: "named override keyed by certificate name wins over category override",
@@ -1111,7 +1111,7 @@ func TestSetTargetCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 				NamedCertificates:  []configv1alpha1.PKINamedCertificateConfig{namedCertificate("openshift.io/test.target", rsaKey(2048))},
 			}),
 			certName: "openshift.io/test.target",
-			want:     mustRSA(2048),
+			want:     rsaKeySpec(2048),
 		},
 		{
 			name: "missing PKI resource fails the sync",
@@ -1168,7 +1168,7 @@ func TestSetTargetCertKeyPairSecret_WithPKIConfigProvider(t *testing.T) {
 // ECDSA CA. The legacy per-component path is not used for old-shape
 // resources because it cannot issue under ECDSA CAs.
 func TestSetTargetCertKeyPairSecret_OldShapeUnmanagedResource(t *testing.T) {
-	caConfig, err := crypto.NewSigningCertificate("test-ca", mustECDSA(crypto.P384))
+	caConfig, err := crypto.NewSigningCertificate("test-ca", mustGenerator(ecdsaKeySpec(crypto.P384)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1180,17 +1180,17 @@ func TestSetTargetCertKeyPairSecret_OldShapeUnmanagedResource(t *testing.T) {
 	testCases := []struct {
 		name string
 		mode configv1alpha1.PKICertificateManagementMode
-		want crypto.KeyPairGenerator
+		want crypto.KeySpec
 	}{
 		{
 			name: "unmanaged mode resolves through the default policy",
 			mode: configv1alpha1.PKICertificateManagementModeUnmanaged,
-			want: mustECDSA(crypto.P256),
+			want: ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "default mode resolves through the default policy",
 			mode: configv1alpha1.PKICertificateManagementModeDefault,
-			want: mustECDSA(crypto.P256),
+			want: ecdsaKeySpec(crypto.P256),
 		},
 	}
 	for _, tc := range testCases {

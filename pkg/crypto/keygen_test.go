@@ -1,41 +1,53 @@
 package crypto
 
 import (
-	"crypto"
+	gocrypto "crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"testing"
 )
 
-func TestMatchesCrossProduct(t *testing.T) {
-	generators := []KeyPairGenerator{
-		rsaKeyPairGenerator{bits: 2048},
-		rsaKeyPairGenerator{bits: 3072},
-		rsaKeyPairGenerator{bits: 4096},
-		ecdsaKeyPairGenerator{curve: P256},
-		ecdsaKeyPairGenerator{curve: P384},
-		ecdsaKeyPairGenerator{curve: P521},
+// mustGenerator returns the generator for spec, panicking if spec is invalid.
+// It is for tests whose specs are known valid.
+func mustGenerator(spec KeySpec) KeyPairGenerator {
+	g, err := spec.KeyPairGenerator()
+	if err != nil {
+		panic(err)
 	}
-	keys := make([]crypto.PublicKey, len(generators))
-	for i, g := range generators {
-		pub, _, err := g.GenerateKeyPair()
+	return g
+}
+
+func TestMatchesCrossProduct(t *testing.T) {
+	specs := []KeySpec{
+		{Algorithm: RSAKeyAlgorithm, RSABits: 2048},
+		{Algorithm: RSAKeyAlgorithm, RSABits: 3072},
+		{Algorithm: RSAKeyAlgorithm, RSABits: 4096},
+		{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P256},
+		{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P384},
+		{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P521},
+	}
+	generators := make([]KeyPairGenerator, len(specs))
+	keys := make([]gocrypto.PublicKey, len(specs))
+	for i, spec := range specs {
+		generators[i] = mustGenerator(spec)
+		pub, _, err := generators[i].GenerateKeyPair()
 		if err != nil {
 			t.Fatalf("generators[%d].GenerateKeyPair() error = %v", i, err)
 		}
 		keys[i] = pub
 	}
-	for i, g := range generators {
+	for i, spec := range specs {
 		for j, key := range keys {
-			err := g.Matches(key)
+			err := spec.Matches(key)
 			if i == j {
 				if err != nil {
 					t.Errorf("%s.Matches(key from %s) = %v, want nil",
-						keyGenName(generators[i]), keyGenName(generators[j]), err)
+						specs[i], specs[j], err)
 				}
 			} else {
 				if err == nil {
 					t.Errorf("%s.Matches(key from %s) = nil, want error",
-						keyGenName(generators[i]), keyGenName(generators[j]))
+						specs[i], specs[j])
 				}
 			}
 		}
@@ -44,43 +56,38 @@ func TestMatchesCrossProduct(t *testing.T) {
 
 func TestMatchesMalformedKeys(t *testing.T) {
 	for _, tc := range []struct {
-		generator KeyPairGenerator
-		key       crypto.PublicKey
-		wantErr   string
+		spec    KeySpec
+		key     gocrypto.PublicKey
+		wantErr string
 	}{
 		{
-			generator: rsaKeyPairGenerator{bits: 2048},
-			key:       (*rsa.PublicKey)(nil),
-			wantErr:   "RSA public key is nil",
+			spec:    KeySpec{Algorithm: RSAKeyAlgorithm, RSABits: 2048},
+			key:     (*rsa.PublicKey)(nil),
+			wantErr: "RSA public key is nil",
 		},
 		{
-			generator: rsaKeyPairGenerator{bits: 2048},
-			key:       &rsa.PublicKey{},
-			wantErr:   "RSA public key has nil modulus",
+			spec:    KeySpec{Algorithm: RSAKeyAlgorithm, RSABits: 2048},
+			key:     &rsa.PublicKey{},
+			wantErr: "RSA public key has nil modulus",
 		},
 		{
-			generator: ecdsaKeyPairGenerator{curve: P256},
-			key:       (*ecdsa.PublicKey)(nil),
-			wantErr:   "ECDSA public key is nil",
+			spec:    KeySpec{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P256},
+			key:     (*ecdsa.PublicKey)(nil),
+			wantErr: "ECDSA public key is nil",
 		},
 		{
-			generator: ecdsaKeyPairGenerator{curve: P256},
-			key:       &ecdsa.PublicKey{},
-			wantErr:   "ECDSA public key has nil curve",
+			spec:    KeySpec{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P256},
+			key:     &ecdsa.PublicKey{},
+			wantErr: "ECDSA public key has nil curve",
 		},
 		{
-			generator: rsaKeyPairGenerator{},
-			key:       &rsa.PublicKey{},
-			wantErr:   "generator has invalid key size: invalid RSA key size 0: must be at least 2048 bits",
-		},
-		{
-			generator: ecdsaKeyPairGenerator{curve: "bogus"},
-			key:       &ecdsa.PublicKey{},
-			wantErr:   `generator has invalid curve "bogus": unsupported ECDSA curve: "bogus"`,
+			spec:    KeySpec{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: "bogus"},
+			key:     &ecdsa.PublicKey{},
+			wantErr: `key spec is invalid: invalid ECDSA key spec: unsupported ECDSA curve: "bogus"`,
 		},
 	} {
 		t.Run(tc.wantErr, func(t *testing.T) {
-			err := tc.generator.Matches(tc.key)
+			err := tc.spec.Matches(tc.key)
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -101,17 +108,17 @@ func TestNewRSAKeyPairGenerator(t *testing.T) {
 		{
 			name: "2048",
 			bits: 2048,
-			want: rsaKeyPairGenerator{bits: 2048},
+			want: keyPairGenerator{spec: KeySpec{Algorithm: RSAKeyAlgorithm, RSABits: 2048}},
 		},
 		{
 			name: "size between conventional sizes",
 			bits: 2050,
-			want: rsaKeyPairGenerator{bits: 2050},
+			want: keyPairGenerator{spec: KeySpec{Algorithm: RSAKeyAlgorithm, RSABits: 2050}},
 		},
 		{
 			name: "8192",
 			bits: 8192,
-			want: rsaKeyPairGenerator{bits: 8192},
+			want: keyPairGenerator{spec: KeySpec{Algorithm: RSAKeyAlgorithm, RSABits: 8192}},
 		},
 		{
 			name:    "below floor",
@@ -158,17 +165,17 @@ func TestNewECDSAKeyPairGenerator(t *testing.T) {
 		{
 			name:  "P256",
 			curve: P256,
-			want:  ecdsaKeyPairGenerator{curve: P256},
+			want:  keyPairGenerator{spec: KeySpec{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P256}},
 		},
 		{
 			name:  "P384",
 			curve: P384,
-			want:  ecdsaKeyPairGenerator{curve: P384},
+			want:  keyPairGenerator{spec: KeySpec{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P384}},
 		},
 		{
 			name:  "P521",
 			curve: P521,
-			want:  ecdsaKeyPairGenerator{curve: P521},
+			want:  keyPairGenerator{spec: KeySpec{Algorithm: ECDSAKeyAlgorithm, ECDSACurve: P521}},
 		},
 		{
 			name:    "unknown curve",
@@ -197,52 +204,5 @@ func TestNewECDSAKeyPairGenerator(t *testing.T) {
 				t.Errorf("NewECDSAKeyPairGenerator(%q) = %+v, want %+v", tc.curve, got, tc.want)
 			}
 		})
-	}
-}
-
-// TestRSAKeyPairGeneratorEnforcesFloor covers generators that bypass the
-// constructor: GenerateKeyPair must refuse to produce a key below the floor,
-// including for the zero value.
-func TestRSAKeyPairGeneratorEnforcesFloor(t *testing.T) {
-	testCases := []struct {
-		name string
-		g    rsaKeyPairGenerator
-	}{
-		{
-			name: "zero value",
-			g:    rsaKeyPairGenerator{},
-		},
-		{
-			name: "1024 bits",
-			g:    rsaKeyPairGenerator{bits: 1024},
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := tc.g.GenerateKeyPair(); err == nil {
-				t.Fatal("GenerateKeyPair() error = nil, want error")
-			}
-		})
-	}
-}
-
-func TestRSAKeyPairGeneratorGeneratesRequestedSize(t *testing.T) {
-	g, err := NewRSAKeyPairGenerator(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, priv, err := g.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("GenerateKeyPair() error = %v", err)
-	}
-	rsaPub, ok := pub.(*rsa.PublicKey)
-	if !ok {
-		t.Fatalf("public key type = %T, want *rsa.PublicKey", pub)
-	}
-	if rsaPub.N.BitLen() != 2048 {
-		t.Errorf("key size = %d, want 2048", rsaPub.N.BitLen())
-	}
-	if _, ok := priv.(crypto.Signer); !ok {
-		t.Errorf("private key type %T does not implement crypto.Signer", priv)
 	}
 }

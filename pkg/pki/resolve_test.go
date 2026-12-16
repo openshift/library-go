@@ -1,8 +1,6 @@
 package pki
 
 import (
-	gocrypto "crypto"
-	"errors"
 	"strings"
 	"testing"
 
@@ -44,7 +42,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 		policy          configv1alpha1.PKICertificatePolicy
 		certType        CertificateType
 		certificateName string
-		want            crypto.KeyPairGenerator
+		want            crypto.KeySpec
 		wantErr         string // empty means no error expected
 	}{
 		{
@@ -52,21 +50,21 @@ func TestResolveCertificateConfig(t *testing.T) {
 			policy:          defaultsOnly(ecdsaP256),
 			certType:        CertificateTypeCA,
 			certificateName: "openshift.io/test.ca",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name:            "server uses defaults when no category override",
 			policy:          defaultsOnly(ecdsaP256),
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name:            "client uses defaults when no category override",
 			policy:          defaultsOnly(ecdsaP256),
 			certType:        CertificateTypeClient,
 			certificateName: "openshift.io/test.client",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "ca category override wins over defaults",
@@ -76,7 +74,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeCA,
 			certificateName: "openshift.io/test.ca",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name: "server category override wins over defaults",
@@ -86,7 +84,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name: "client category override wins over defaults",
@@ -96,7 +94,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeClient,
 			certificateName: "openshift.io/test.client",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name: "named override wins over category override",
@@ -112,7 +110,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustRSA(2048),
+			want:            rsaKeySpec(2048),
 		},
 		{
 			name: "named override wins over defaults when no category override",
@@ -127,7 +125,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name: "named override applies to ca certificates",
@@ -143,7 +141,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeCA,
 			certificateName: "openshift.io/test.ca",
-			want:            mustRSA(2048),
+			want:            rsaKeySpec(2048),
 		},
 		{
 			name: "named override applies to client certificates",
@@ -158,7 +156,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeClient,
 			certificateName: "openshift.io/test.client",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			// A named entry without a key is inert for key resolution: the
@@ -177,7 +175,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name: "named entry with unset key falls through to defaults",
@@ -191,7 +189,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "named entry for another certificate is ignored",
@@ -206,7 +204,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			// An empty certificate name never matches named entries, not
@@ -223,7 +221,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "peer resolves stronger of server and client",
@@ -234,7 +232,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypePeer,
 			certificateName: "openshift.io/test.peer",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "peer resolves stronger of server and client when server is stronger",
@@ -244,14 +242,14 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypePeer,
 			certificateName: "openshift.io/test.peer",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			name:            "peer with neither category override uses defaults",
 			policy:          defaultsOnly(rsa3072),
 			certType:        CertificateTypePeer,
 			certificateName: "openshift.io/test.peer",
-			want:            mustRSA(3072),
+			want:            rsaKeySpec(3072),
 		},
 		{
 			// A named entry without a key also falls through for peer
@@ -269,7 +267,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypePeer,
 			certificateName: "openshift.io/test.peer",
-			want:            mustECDSA(crypto.P384),
+			want:            ecdsaKeySpec(crypto.P384),
 		},
 		{
 			// An invalid named key must error, not fall through: only an
@@ -330,7 +328,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "named entry without a prefix is ignored",
@@ -345,7 +343,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			name: "named entry differing only in case is ignored",
@@ -360,7 +358,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustECDSA(crypto.P256),
+			want:            ecdsaKeySpec(crypto.P256),
 		},
 		{
 			// The API validates namedCertificates as a map keyed by name, so
@@ -382,7 +380,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypeServer,
 			certificateName: "openshift.io/test.server",
-			want:            mustRSA(2048),
+			want:            rsaKeySpec(2048),
 		},
 		{
 			// Explicit beats derived: a matching named override wins even
@@ -402,7 +400,7 @@ func TestResolveCertificateConfig(t *testing.T) {
 			},
 			certType:        CertificateTypePeer,
 			certificateName: "openshift.io/test.peer",
-			want:            mustRSA(2048),
+			want:            rsaKeySpec(2048),
 		},
 		{
 			name:            "unknown certificate type is an error",
@@ -444,50 +442,9 @@ func TestResolveCertificateConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveCertificateConfig() error = %v", err)
 			}
-			if got := unwrapSelfCheck(t, cfg.Key); got != tc.want {
-				t.Errorf("Key = %+v, want %+v", got, tc.want)
+			if cfg.Key != tc.want {
+				t.Errorf("Key = %+v, want %+v", cfg.Key, tc.want)
 			}
 		})
-	}
-}
-
-// unwrapSelfCheck returns the generator inside the self-checking wrapper
-// that ResolveCertificateConfig applies to every resolved key, so tests can
-// compare it directly. It fails the test if the wrapper is missing.
-func unwrapSelfCheck(t *testing.T, g crypto.KeyPairGenerator) crypto.KeyPairGenerator {
-	t.Helper()
-	sc, ok := g.(selfCheckingKeyPairGenerator)
-	if !ok {
-		t.Fatalf("resolved key %T is not wrapped in selfCheckingKeyPairGenerator", g)
-	}
-	return sc.inner
-}
-
-var brokenKeyPairGeneratorError = errors.New("test")
-
-// brokenKeyPairGenerator generates ECDSA P-256 keys and
-// unconditionally returns a non-nil error from Matches. This
-// intentionally violates the contract of KeyPairGenerator.
-type brokenKeyPairGenerator struct{}
-
-func (brokenKeyPairGenerator) GenerateKeyPair() (gocrypto.PublicKey, gocrypto.PrivateKey, error) {
-	return mustECDSA(crypto.P256).GenerateKeyPair()
-}
-
-func (brokenKeyPairGenerator) Matches(pub gocrypto.PublicKey) error {
-	return brokenKeyPairGeneratorError
-}
-
-// TestSelfCheckingKeyPairGenerator demonstrates that selfCheckingKeyPairGenerator will return a
-// non-nil error from GenerateKeyPair if the Match method of the KeyPairGenerator it wraps does not
-// recognize a key that it has itself generated.
-func TestSelfCheckingKeyPairGenerator(t *testing.T) {
-	g := selfCheckingKeyPairGenerator{inner: brokenKeyPairGenerator{}}
-	_, _, err := g.GenerateKeyPair()
-	if err == nil {
-		t.Fatal("expected error from self-checking wrapper with broken generator")
-	}
-	if !errors.Is(err, brokenKeyPairGeneratorError) {
-		t.Errorf("unexpected error: %v", err)
 	}
 }

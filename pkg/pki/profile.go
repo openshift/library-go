@@ -34,25 +34,30 @@ func defaultCertificatePolicy() configv1alpha1.PKICertificatePolicy {
 	}
 }
 
-// KeyPairGeneratorFromAPI converts a configv1alpha1.PKIKeyConfig to a
-// crypto.KeyPairGenerator. RSA key sizes below crypto.MinRSAKeySize are
-// rejected; which sizes above that floor are allowed is enforced by the PKI
-// API's validation, not here.
-func KeyPairGeneratorFromAPI(apiKey configv1alpha1.PKIKeyConfig) (crypto.KeyPairGenerator, error) {
+// KeySpecFromAPI converts a configv1alpha1.PKIKeyConfig to a crypto.KeySpec.
+// The returned spec is validated: RSA key sizes below crypto.MinRSAKeySize
+// are rejected. Which sizes above that floor are allowed is enforced by the
+// PKI API's validation, not here.
+func KeySpecFromAPI(apiKey configv1alpha1.PKIKeyConfig) (crypto.KeySpec, error) {
+	var spec crypto.KeySpec
 	switch apiKey.Algorithm {
-	case "":
-		return nil, fmt.Errorf("key.algorithm is required")
 	case configv1alpha1.PKIKeyAlgorithmRSA:
-		return crypto.NewRSAKeyPairGenerator(int(apiKey.RSA.KeySize))
+		spec = crypto.KeySpec{Algorithm: crypto.RSAKeyAlgorithm, RSABits: int(apiKey.RSA.KeySize)}
 	case configv1alpha1.PKIKeyAlgorithmECDSA:
 		curve, err := ecdsaCurveFromAPI(apiKey.ECDSA.Curve)
 		if err != nil {
-			return nil, err
+			return crypto.KeySpec{}, err
 		}
-		return crypto.NewECDSAKeyPairGenerator(curve)
+		spec = crypto.KeySpec{Algorithm: crypto.ECDSAKeyAlgorithm, ECDSACurve: curve}
+	case "":
+		return crypto.KeySpec{}, fmt.Errorf("key.algorithm is required")
 	default:
-		return nil, fmt.Errorf("unknown key algorithm: %q", apiKey.Algorithm)
+		return crypto.KeySpec{}, fmt.Errorf("unknown key algorithm: %q", apiKey.Algorithm)
 	}
+	if err := spec.Validate(); err != nil {
+		return crypto.KeySpec{}, err
+	}
+	return spec, nil
 }
 
 // ecdsaCurveFromAPI converts an API ECDSA curve name to the crypto package's ECDSACurve.
