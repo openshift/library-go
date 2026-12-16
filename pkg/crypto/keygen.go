@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"errors"
 	"fmt"
 )
 
@@ -19,7 +20,72 @@ const (
 	RSAKeyAlgorithm KeyAlgorithm = "RSA"
 	// ECDSAKeyAlgorithm specifies ECDSA key generation.
 	ECDSAKeyAlgorithm KeyAlgorithm = "ECDSA"
+	// MLDSAKeyAlgorithm specifies ML-DSA (FIPS 204) key generation.
+	MLDSAKeyAlgorithm KeyAlgorithm = "MLDSA"
 )
+
+var errMLDSAUnsupported = errors.New("ML-DSA keys require library-go built with Go 1.27 or later")
+
+// MLDSAParameterSet identifies a FIPS 204 ML-DSA parameter set.
+type MLDSAParameterSet string
+
+const (
+	// MLDSA44 specifies ML-DSA-44, NIST security category 2.
+	MLDSA44 MLDSAParameterSet = "MLDSA44"
+	// MLDSA65 specifies ML-DSA-65, NIST security category 3.
+	MLDSA65 MLDSAParameterSet = "MLDSA65"
+	// MLDSA87 specifies ML-DSA-87, NIST security category 5.
+	MLDSA87 MLDSAParameterSet = "MLDSA87"
+)
+
+// NewMLDSAKeyPairGenerator returns a KeyPairGenerator for ML-DSA keys with the
+// given parameter set. It returns an error when library-go was built with a
+// Go toolchain older than 1.27, which has no ML-DSA implementation.
+func NewMLDSAKeyPairGenerator(ps MLDSAParameterSet) (KeyPairGenerator, error) {
+	if err := validateMLDSAParameterSet(ps); err != nil {
+		return nil, err
+	}
+	if !mldsaSupported {
+		return nil, fmt.Errorf("cannot generate %s keys: %w", ps, errMLDSAUnsupported)
+	}
+	return mldsaKeyPairGenerator{parameterSet: ps}, nil
+}
+
+func validateMLDSAParameterSet(ps MLDSAParameterSet) error {
+	switch ps {
+	case MLDSA44, MLDSA65, MLDSA87:
+		return nil
+	default:
+		return fmt.Errorf("unsupported ML-DSA parameter set: %q", ps)
+	}
+}
+
+// mldsaKeyPairGenerator generates ML-DSA key pairs. Construct it with
+// NewMLDSAKeyPairGenerator.
+type mldsaKeyPairGenerator struct {
+	parameterSet MLDSAParameterSet
+}
+
+func (g mldsaKeyPairGenerator) Matches(pub crypto.PublicKey) error {
+	if err := validateMLDSAParameterSet(g.parameterSet); err != nil {
+		return fmt.Errorf("generator has invalid parameter set: %w", err)
+	}
+	ps, ok := mldsaParameterSetOf(pub)
+	if !ok {
+		return fmt.Errorf("public key is %T, not an ML-DSA public key", pub)
+	}
+	if ps != g.parameterSet {
+		return fmt.Errorf("ML-DSA parameter set is %q, not %q", ps, g.parameterSet)
+	}
+	return nil
+}
+
+func (g mldsaKeyPairGenerator) GenerateKeyPair() (crypto.PublicKey, crypto.PrivateKey, error) {
+	if err := validateMLDSAParameterSet(g.parameterSet); err != nil {
+		return nil, nil, err
+	}
+	return generateMLDSAKey(g.parameterSet)
+}
 
 // ECDSACurve identifies a named ECDSA curve.
 type ECDSACurve string
@@ -157,13 +223,17 @@ func (g ecdsaKeyPairGenerator) ellipticCurve() (elliptic.Curve, error) {
 }
 
 // KeyUsageForPublicKey returns the x509.KeyUsage flags appropriate for the
-// given public key type. ECDSA keys use DigitalSignature only; RSA keys also
-// include KeyEncipherment.
+// given public key type. ECDSA and ML-DSA keys use DigitalSignature only; RSA
+// keys also include KeyEncipherment.
 func KeyUsageForPublicKey(pub crypto.PublicKey) x509.KeyUsage {
 	switch pub.(type) {
 	case *ecdsa.PublicKey:
 		return x509.KeyUsageDigitalSignature
 	default:
+		// RFC 9881 forbids keyEncipherment on ML-DSA certificates.
+		if _, ok := mldsaParameterSetOf(pub); ok {
+			return x509.KeyUsageDigitalSignature
+		}
 		return x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature
 	}
 }
@@ -185,7 +255,11 @@ func SubjectKeyIDFromPublicKey(pub crypto.PublicKey) ([]byte, error) {
 		}
 		rawBytes = ecdhKey.Bytes()
 	default:
-		return nil, fmt.Errorf("unsupported public key type: %T", pub)
+		b, ok := mldsaPublicKeyBytes(pub)
+		if !ok {
+			return nil, fmt.Errorf("unsupported public key type: %T", pub)
+		}
+		rawBytes = b
 	}
 	hash := sha256.Sum256(rawBytes)
 	return hash[:20], nil

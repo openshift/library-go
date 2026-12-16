@@ -6,10 +6,10 @@ import (
 )
 
 // StrongerKeyPairGenerator returns whichever of a or b provides the higher
-// NIST security strength. On a tie, ECDSA is preferred over RSA, and
-// otherwise a is returned. Generators not created by this package are an
-// error, so that callers fail closed instead of silently picking the weaker
-// key when new key algorithms are added.
+// NIST security strength. On a tie, ML-DSA is preferred over ECDSA and ECDSA
+// over RSA, and otherwise a is returned. Generators not created by this
+// package are an error, so that callers fail closed instead of silently
+// picking the weaker key when new key algorithms are added.
 func StrongerKeyPairGenerator(a, b KeyPairGenerator) (KeyPairGenerator, error) {
 	sa, err := securityBits(a)
 	if err != nil {
@@ -25,7 +25,14 @@ func StrongerKeyPairGenerator(a, b KeyPairGenerator) (KeyPairGenerator, error) {
 	if sa > sb {
 		return a, nil
 	}
-	// Equal strength: prefer ECDSA over RSA.
+	// Equal strength: prefer ML-DSA, which also resists quantum attacks, then
+	// ECDSA over RSA.
+	if _, ok := a.(mldsaKeyPairGenerator); ok {
+		return a, nil
+	}
+	if _, ok := b.(mldsaKeyPairGenerator); ok {
+		return b, nil
+	}
 	if _, ok := a.(ecdsaKeyPairGenerator); ok {
 		return a, nil
 	}
@@ -52,6 +59,18 @@ func securityBits(g KeyPairGenerator) (int, error) {
 			return 256, nil
 		}
 		return 0, fmt.Errorf("unknown ECDSA curve %q", g.curve)
+	case mldsaKeyPairGenerator:
+		// FIPS 204 security categories 2, 3 and 5 are defined against
+		// SHA-256 collisions, AES-192 and AES-256 key search.
+		switch g.parameterSet {
+		case MLDSA44:
+			return 128, nil
+		case MLDSA65:
+			return 192, nil
+		case MLDSA87:
+			return 256, nil
+		}
+		return 0, fmt.Errorf("unknown ML-DSA parameter set %q", g.parameterSet)
 	}
 	return 0, fmt.Errorf("cannot determine security strength of key generator %T", g)
 }

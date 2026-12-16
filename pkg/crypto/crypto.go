@@ -1328,8 +1328,14 @@ func EncodeKey(key crypto.PrivateKey) ([]byte, error) {
 			return []byte{}, err
 		}
 	default:
-		return []byte{}, errors.New("unrecognized key type")
-
+		// PKCS#8 covers key types without a legacy PEM form, such as ML-DSA.
+		keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			return []byte{}, fmt.Errorf("unrecognized key type %T: %w", key, err)
+		}
+		if err := pem.Encode(&b, &pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes}); err != nil {
+			return []byte{}, err
+		}
 	}
 	return b.Bytes(), nil
 }
