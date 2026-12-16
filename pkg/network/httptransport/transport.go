@@ -28,6 +28,7 @@ type Option func(*Config) error
 //		}
 //	}
 type Config struct {
+	serverName         string
 	basePool           *x509.CertPool
 	staticCAs          [][]*x509.Certificate
 	caContentProviders []dynamiccertificates.CAContentProvider
@@ -37,6 +38,19 @@ type Config struct {
 	disableHTTP2       bool
 	tlsMinVersion      uint16
 	tlsCipherSuites    []uint16
+}
+
+// WithServerName sets the name used for TLS certificate verification and, for
+// DNS names, SNI. An empty name lets net/http use each TLS peer's hostname.
+// If supplied multiple times, the last value wins.
+//
+// For an HTTPS request through an HTTPS proxy, net/http uses a non-empty
+// override for both the proxy and the origin TLS handshakes.
+func WithServerName(serverName string) Option {
+	return func(config *Config) error {
+		config.serverName = serverName
+		return nil
+	}
 }
 
 // WithCAContentProvider adds a CA content provider to the transport's trust pool.
@@ -247,6 +261,7 @@ func (config *Config) newHTTPTransport() (*http.Transport, error) {
 	// The slices taken from config are never modified after the options are
 	// applied, so the transports can share them.
 	tlsConfig := &tls.Config{
+		ServerName:   config.serverName,
 		RootCAs:      rootCAs,
 		Certificates: config.clientCertificates,
 		MinVersion:   cmp.Or(config.tlsMinVersion, libcrypto.DefaultTLSVersion()),
