@@ -373,6 +373,40 @@ func TestRenderGuardPod(t *testing.T) {
 			guardExists: true,
 		},
 		{
+			name: "Guard pod with writable root filesystem is recreated",
+			infraObject: &configv1.Infrastructure{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "cluster",
+				},
+				Status: configv1.InfrastructureStatus{
+					ControlPlaneTopology: configv1.SingleReplicaTopologyMode,
+				},
+			},
+			operandPod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "operand1",
+					Namespace: "test",
+					Labels:    map[string]string{"app": "operand"},
+				},
+				Spec: corev1.PodSpec{
+					NodeName: "master1",
+				},
+				Status: corev1.PodStatus{
+					PodIP: "1.1.1.1",
+				},
+			},
+			node:     fakeMasterNode("master1"),
+			guardPod: guardPodWithWritableRootFilesystem(),
+			guardServiceAccount: &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "guard-sa",
+					Namespace: "test",
+					Labels:    map[string]string{"app": "guard"},
+				},
+			},
+			guardExists: true,
+		},
+		{
 			name: "Operand guard pod created on arbiter",
 			infraObject: &configv1.Infrastructure{
 				ObjectMeta: v1.ObjectMeta{
@@ -760,6 +794,10 @@ func TestRenderGuardPod(t *testing.T) {
 						if probe.Port.IntValue() != 99999 {
 							t.Errorf("%s: unexpected port in ReadinessProbe in the guard, expected 99999, got %v instead", test.name, probe.Port.IntValue())
 						}
+						securityContext := p.Spec.Containers[0].SecurityContext
+						if securityContext == nil || securityContext.ReadOnlyRootFilesystem == nil || !*securityContext.ReadOnlyRootFilesystem {
+							t.Errorf("%s: expected guard container root filesystem to be read-only", test.name)
+						}
 
 						if p.Status.Phase != "" {
 							t.Errorf("%s: unexpected pod status: %v, expected no status set", test.name, p.Status.Phase)
@@ -790,6 +828,21 @@ func TestRenderGuardPod(t *testing.T) {
 			}
 		})
 	}
+}
+
+func guardPodWithWritableRootFilesystem() *corev1.Pod {
+	pod := resourceread.ReadPodV1OrDie(podTemplate)
+	pod.Name = getGuardPodName("operand", "master1")
+	pod.Namespace = "test"
+	pod.Spec.Hostname = getGuardPodHostname("test", "master1")
+	pod.Spec.NodeName = "master1"
+	pod.Spec.ServiceAccountName = "guard-sa"
+	pod.Spec.Containers[0].Image = getInstallerPodImageFromEnv()
+	pod.Spec.Containers[0].ReadinessProbe.HTTPGet.Host = "1.1.1.1"
+	pod.Spec.Containers[0].ReadinessProbe.HTTPGet.Port = intstr.FromInt(99999)
+	pod.Spec.Containers[0].SecurityContext = nil
+	pod.Status.Phase = corev1.PodRunning
+	return pod
 }
 
 // change a guard pod based on a change of an operand ip address (to update the readiness probe)
