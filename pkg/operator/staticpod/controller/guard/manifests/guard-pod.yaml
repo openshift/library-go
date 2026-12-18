@@ -21,6 +21,8 @@ spec:
     - name: guard
       image: # Value set by operator
       imagePullPolicy: IfNotPresent
+      securityContext:
+        readOnlyRootFilesystem: true
       terminationMessagePolicy: FallbackToLogsOnError
       command:
         - /bin/bash
