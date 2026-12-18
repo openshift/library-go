@@ -955,6 +955,19 @@ func TestGuardPodTemplate(t *testing.T) {
 				return nil
 			},
 		},
+		{
+			name: "sets the guard container root filesystem read-only",
+			check: func(pod *corev1.Pod) error {
+				if len(pod.Spec.Containers) != 1 {
+					return fmt.Errorf("expected one guard container, got %d", len(pod.Spec.Containers))
+				}
+				securityContext := pod.Spec.Containers[0].SecurityContext
+				if securityContext == nil || securityContext.ReadOnlyRootFilesystem == nil || !*securityContext.ReadOnlyRootFilesystem {
+					return fmt.Errorf("expected guard container root filesystem to be read-only")
+				}
+				return nil
+			},
+		},
 	}
 
 	pod := resourceread.ReadPodV1OrDie(podTemplate)
