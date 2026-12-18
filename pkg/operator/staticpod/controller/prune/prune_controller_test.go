@@ -375,6 +375,10 @@ func TestSync(t *testing.T) {
 				if gotArgs != tc.expectedPruneArgs {
 					t.Errorf("unexpected arguments:\n      got: %s\n expected: %s", gotArgs, tc.expectedPruneArgs)
 				}
+				securityContext := prunerPod.Spec.Containers[0].SecurityContext
+				if securityContext == nil || securityContext.ReadOnlyRootFilesystem == nil || !*securityContext.ReadOnlyRootFilesystem {
+					t.Error("pruner container root filesystem is not read-only")
+				}
 			}
 		})
 	}

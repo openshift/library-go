@@ -16,6 +16,7 @@ spec:
       imagePullPolicy: IfNotPresent
       securityContext:
         privileged: true
+        readOnlyRootFilesystem: true
         runAsUser: 0
       env:
         - name: POD_NAME

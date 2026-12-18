@@ -1299,6 +1299,10 @@ func TestEnsureInstallerPod(t *testing.T) {
 			if tt.expectedErr != "" {
 				t.Errorf("InstallerController.ensureInstallerPod() passed but expected error %s", tt.expectedErr)
 			}
+			securityContext := installerPod.Spec.Containers[0].SecurityContext
+			if securityContext == nil || securityContext.ReadOnlyRootFilesystem == nil || !*securityContext.ReadOnlyRootFilesystem {
+				t.Error("installer container root filesystem is not read-only")
+			}
 
 			if len(tt.expectedArgs) != len(installerPod.Spec.Containers[0].Args) {
 				t.Fatalf("expected arguments does not match container arguments: %#v != %#v", tt.expectedArgs, installerPod.Spec.Containers[0].Args)
