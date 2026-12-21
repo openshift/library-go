@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -25,7 +26,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/diff"
-	"k8s.io/client-go/kubernetes/fake"
 )
 
 const (
@@ -1108,11 +1108,11 @@ func TestUpdateOperatorStatus(t *testing.T) {
 
 			// act
 			target := &Controller{
-				operatorClient:  fakeOperatorClient,
-				targetNamespace: targetNs,
-				podsLister:      newFakePodLister(t, scenario.pods, scenario.podListErr),
-				kubeClient:      fake.NewSimpleClientset(testReplicaSet(targetNs)),
-				delegate:        delegate,
+				operatorClient:    fakeOperatorClient,
+				targetNamespace:   targetNs,
+				podsLister:        newFakePodLister(t, scenario.pods, scenario.podListErr),
+				replicaSetsLister: newReplicaSetLister(t, testReplicaSet(targetNs)),
+				delegate:          delegate,
 			}
 
 			syncCtx := factory.NewSyncContext("workloadcontroller_test", events.NewInMemoryRecorder("workloadcontroller_test", clocktesting.NewFakePassiveClock(time.Now())))
@@ -1162,7 +1162,7 @@ func TestUpdateOperatorStatusApplyError(t *testing.T) {
 			},
 		},
 	}
-	c := &Controller{operatorClient: failingStatusClient{err: applyErr}, kubeClient: fake.NewSimpleClientset()}
+	c := &Controller{operatorClient: failingStatusClient{err: applyErr}, replicaSetsLister: newReplicaSetLister(t)}
 	syncCtx := factory.NewSyncContext("workload", events.NewInMemoryRecorder("workload", clocktesting.NewFakePassiveClock(time.Now())))
 	defer syncCtx.Queue().ShutDown()
 
@@ -1182,6 +1182,17 @@ func testReplicaSet(ns string) *appsv1.ReplicaSet {
 		Name: "apiserver-rs", Namespace: ns, UID: "rs", Labels: testPodLabels(),
 		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", APIVersion: "apps/v1", Name: "apiserver", UID: "deployment", Controller: ptr.To(true)}},
 	}}
+}
+
+// newReplicaSetLister returns a lister backed by a real indexer.
+func newReplicaSetLister(t *testing.T, replicaSets ...*appsv1.ReplicaSet) appsv1listers.ReplicaSetLister {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, rs := range replicaSets {
+		if err := indexer.Add(rs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return appsv1listers.NewReplicaSetLister(indexer)
 }
 
 func testSelector() *metav1.LabelSelector {
@@ -1276,11 +1287,11 @@ func TestPodDeadlineRequeuesWorkload(t *testing.T) {
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "starting", Namespace: ns, Labels: testPodLabels(), CreationTimestamp: metav1.Now()}}
 		client := v1helpers.NewFakeOperatorClient(&operatorv1.OperatorSpec{ManagementState: operatorv1.Managed}, &operatorv1.OperatorStatus{}, nil)
 		c := &Controller{
-			operatorClient:  client,
-			targetNamespace: ns,
-			kubeClient:      fake.NewSimpleClientset(testReplicaSet(ns)),
-			delegate:        &testDelegate{preconditionReady: true, syncWorkload: workload},
-			podsLister:      newFakePodLister(t, []*corev1.Pod{pod}, nil),
+			operatorClient:    client,
+			targetNamespace:   ns,
+			replicaSetsLister: newReplicaSetLister(t, testReplicaSet(ns)),
+			delegate:          &testDelegate{preconditionReady: true, syncWorkload: workload},
+			podsLister:        newFakePodLister(t, []*corev1.Pod{pod}, nil),
 		}
 		recorder := events.NewInMemoryRecorder("deadline", clocktesting.NewFakePassiveClock(time.Now()))
 		syncCtx := keyedSyncContext{SyncContext: factory.NewSyncContext("deadline", recorder), key: "workload-key"}

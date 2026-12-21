@@ -1,7 +1,6 @@
 package deployment
 
 import (
-	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -13,7 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	appsclient "k8s.io/client-go/kubernetes/typed/apps/v1"
+	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/utils/ptr"
 
@@ -57,7 +56,7 @@ type podUnhealthyStreak struct {
 //
 // A non-nil error means that pods or ReplicaSets could not be listed. The returned
 // condition is still valid, and the caller should surface the error as well.
-func (t *PodFailureTracker) DegradedCondition(ctx context.Context, deployment *appsv1.Deployment, podsLister corev1listers.PodLister, replicaSets appsclient.ReplicaSetsGetter, now time.Time) (operatorv1.OperatorCondition, time.Duration, error) {
+func (t *PodFailureTracker) DegradedCondition(deployment *appsv1.Deployment, podsLister corev1listers.PodLister, replicaSetsLister appsv1listers.ReplicaSetLister, now time.Time) (operatorv1.OperatorCondition, time.Duration, error) {
 	if message, timedOut := HasDeploymentTimedOutProgressing(deployment.Status); timedOut {
 		return operatorv1.OperatorCondition{
 			Type:    operatorv1.OperatorStatusTypeDegraded,
@@ -97,7 +96,7 @@ func (t *PodFailureTracker) DegradedCondition(ctx context.Context, deployment *a
 		return degradedAsExpected(), 0, nil
 	}
 
-	pods, err := listDeploymentPods(ctx, deployment, podsLister, replicaSets)
+	pods, err := listDeploymentPods(deployment, podsLister, replicaSetsLister)
 	if err != nil {
 		if missing && deployment.Status.AvailableReplicas == 0 {
 			return degradedUnavailablePod(deployment, nil), 0, err
@@ -146,7 +145,7 @@ func degradedAsExpected() operatorv1.OperatorCondition {
 
 // listDeploymentPods returns active pods claimed by this deployment's ReplicaSets.
 // A Job or another deployment in the same namespace can use the same pod labels.
-func listDeploymentPods(ctx context.Context, deployment *appsv1.Deployment, podsLister corev1listers.PodLister, replicaSets appsclient.ReplicaSetsGetter) ([]*corev1.Pod, error) {
+func listDeploymentPods(deployment *appsv1.Deployment, podsLister corev1listers.PodLister, replicaSetsLister appsv1listers.ReplicaSetLister) ([]*corev1.Pod, error) {
 	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
 	if err != nil {
 		return nil, err
@@ -157,14 +156,13 @@ func listDeploymentPods(ctx context.Context, deployment *appsv1.Deployment, pods
 		return nil, err
 	}
 
-	rsList, err := replicaSets.ReplicaSets(deployment.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	replicaSets, err := replicaSetsLister.ReplicaSets(deployment.Namespace).List(selector)
 	if err != nil {
 		return nil, fmt.Errorf("list ReplicaSets for deployment %s/%s: %w", deployment.Namespace, deployment.Name, err)
 	}
 
 	owned := sets.New[types.UID]()
-	for i := range rsList.Items {
-		rs := &rsList.Items[i]
+	for _, rs := range replicaSets {
 		if metav1.IsControlledBy(rs, deployment) {
 			owned.Insert(rs.UID)
 		}

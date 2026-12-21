@@ -11,10 +11,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/fake"
-	clienttesting "k8s.io/client-go/testing"
+	appsv1listers "k8s.io/client-go/listers/apps/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
@@ -45,6 +45,36 @@ func testReplicaSet(name string, deployment *appsv1.Deployment) *appsv1.ReplicaS
 		Name: name, Namespace: deployment.Namespace, UID: types.UID(name), Labels: testLabels,
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(deployment, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
 	}}
+}
+
+// newReplicaSetLister returns a lister backed by a real indexer.
+func newReplicaSetLister(t *testing.T, replicaSets ...*appsv1.ReplicaSet) appsv1listers.ReplicaSetLister {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, rs := range replicaSets {
+		if err := indexer.Add(rs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return appsv1listers.NewReplicaSetLister(indexer)
+}
+
+// failingReplicaSetLister fails to list ReplicaSets in any namespace.
+type failingReplicaSetLister struct {
+	appsv1listers.ReplicaSetLister
+	err error
+}
+
+func (l failingReplicaSetLister) ReplicaSets(string) appsv1listers.ReplicaSetNamespaceLister {
+	return failingReplicaSetNamespaceLister{err: l.err}
+}
+
+type failingReplicaSetNamespaceLister struct {
+	appsv1listers.ReplicaSetNamespaceLister
+	err error
+}
+
+func (l failingReplicaSetNamespaceLister) List(labels.Selector) ([]*appsv1.ReplicaSet, error) {
+	return nil, l.err
 }
 
 func testPod(name string, created time.Time, ready *corev1.PodCondition) *corev1.Pod {
@@ -210,9 +240,9 @@ func TestDegradedCondition(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			client := fake.NewSimpleClientset(testReplicaSet("web-rs", test.deployment))
+			rsLister := newReplicaSetLister(t, testReplicaSet("web-rs", test.deployment))
 			var tracker PodFailureTracker
-			actual, recheckAfter, err := tracker.DegradedCondition(t.Context(), test.deployment, test.lister, client.AppsV1(), now)
+			actual, recheckAfter, err := tracker.DegradedCondition(test.deployment, test.lister, rsLister, now)
 			if (err != nil) != (test.expectErr != "") {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -255,9 +285,9 @@ func TestDegradedPodReadiness(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			d := testDeployment(2, 1, progressed)
 			d.Spec.MinReadySeconds = 60
-			client := fake.NewSimpleClientset(testReplicaSet("web-rs", d))
+			rsLister := newReplicaSetLister(t, testReplicaSet("web-rs", d))
 			var tracker PodFailureTracker
-			cond, _, err := tracker.DegradedCondition(t.Context(), d, &fakePodLister{pods: []*corev1.Pod{test.pod}}, client.AppsV1(), now)
+			cond, _, err := tracker.DegradedCondition(d, &fakePodLister{pods: []*corev1.Pod{test.pod}}, rsLister, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -351,7 +381,7 @@ func TestPodFailureTracker(t *testing.T) {
 			var tracker PodFailureTracker
 			d := testDeployment(2, 1, progressed)
 			d.Spec.MinReadySeconds = test.minReady
-			client := fake.NewSimpleClientset(testReplicaSet("web-rs", d))
+			rsLister := newReplicaSetLister(t, testReplicaSet("web-rs", d))
 			peer := testPod("peer", old, readySince(old))
 			for _, step := range test.steps {
 				d.Status.AvailableReplicas = 1
@@ -359,7 +389,7 @@ func TestPodFailureTracker(t *testing.T) {
 					d.Status.AvailableReplicas = 2
 				}
 				lister := &fakePodLister{pods: []*corev1.Pod{step.pod, peer}}
-				cond, recheck, err := tracker.DegradedCondition(t.Context(), d, lister, client.AppsV1(), t0.Add(step.at))
+				cond, recheck, err := tracker.DegradedCondition(d, lister, rsLister, t0.Add(step.at))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -379,7 +409,7 @@ func TestDegradedConditionPodOwnership(t *testing.T) {
 	other.UID = "previous-deployment-with-same-name"
 	rs := testReplicaSet("web-rs", d)
 	foreignRS := testReplicaSet("foreign-rs", other)
-	client := fake.NewSimpleClientset(rs, foreignRS)
+	rsLister := newReplicaSetLister(t, rs, foreignRS)
 	jobPod := testPod("job", old, nil)
 	jobPod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job", UID: "job-uid", Controller: ptr.To(true)}}
 	foreignPod := testPod("foreign", old, nil)
@@ -397,11 +427,11 @@ func TestDegradedConditionPodOwnership(t *testing.T) {
 		}
 	}
 	var tracker PodFailureTracker
-	cond, _, err := tracker.DegradedCondition(t.Context(), d, lister, client.AppsV1(), now)
+	cond, _, err := tracker.DegradedCondition(d, lister, rsLister, now)
 	if err != nil || cond.Status != operatorv1.ConditionFalse {
 		t.Fatalf("replacement starting: condition %#v, error %v", cond, err)
 	}
-	cond, _, err = tracker.DegradedCondition(t.Context(), d, lister, client.AppsV1(), now.Add(time.Hour))
+	cond, _, err = tracker.DegradedCondition(d, lister, rsLister, now.Add(time.Hour))
 	want := "1 of 2 requested instances are unavailable for web.ns (container is waiting in replacement pod)"
 	if err != nil || cond.Status != operatorv1.ConditionTrue || cond.Message != want {
 		t.Fatalf("replacement overdue: condition %#v, error %v, want message %q", cond, err, want)
@@ -412,18 +442,15 @@ func TestDegradedConditionReplicaSetListError(t *testing.T) {
 	d := testDeployment(2, 1, progressed)
 	now := time.Now()
 	pods := &fakePodLister{pods: []*corev1.Pod{testPod("a", now, nil)}}
-	client := fake.NewSimpleClientset()
 	listErr := errors.New("ReplicaSet list denied")
-	client.PrependReactor("list", "replicasets", func(clienttesting.Action) (bool, runtime.Object, error) {
-		return true, nil, listErr
-	})
+	rsLister := failingReplicaSetLister{err: listErr}
 	var tracker PodFailureTracker
-	cond, _, err := tracker.DegradedCondition(t.Context(), d, pods, client.AppsV1(), now)
+	cond, _, err := tracker.DegradedCondition(d, pods, rsLister, now)
 	if !errors.Is(err, listErr) || cond.Status != operatorv1.ConditionFalse {
 		t.Fatalf("partial availability: condition %#v, error %v", cond, err)
 	}
 	d.Status.AvailableReplicas = 0
-	cond, _, err = tracker.DegradedCondition(t.Context(), d, pods, client.AppsV1(), now)
+	cond, _, err = tracker.DegradedCondition(d, pods, rsLister, now)
 	if !errors.Is(err, listErr) || cond.Reason != "UnavailablePod" {
 		t.Fatalf("zero availability: condition %#v, error %v", cond, err)
 	}

@@ -282,6 +282,7 @@ func (cs *APIServerControllerSet) WithWorkloadController(
 		cs.operatorClient,
 		kubeClient,
 		kubeInformersForNamespaces.PodLister(),
+		kubeInformersForNamespaces.InformersFor(targetNamespace).Apps().V1().ReplicaSets(),
 		append(informers,
 			kubeInformersForNamespaces.InformersFor(targetNamespace).Core().V1().ConfigMaps().Informer(),
 			kubeInformersForNamespaces.InformersFor(targetNamespace).Core().V1().Secrets().Informer(),

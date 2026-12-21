@@ -12,7 +12,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
+	appsv1informers "k8s.io/client-go/informers/apps/v1"
 	"k8s.io/client-go/kubernetes"
+	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
@@ -59,7 +61,8 @@ type Controller struct {
 	// operandNamePrefix is used to set the version for an operand via versionRecorder.SetVersion method
 	operandNamePrefix string
 
-	podsLister corev1listers.PodLister
+	podsLister        corev1listers.PodLister
+	replicaSetsLister appsv1listers.ReplicaSetLister
 	// podFailureTracker follows pods flapping between Ready and NotReady across syncs.
 	podFailureTracker deployment.PodFailureTracker
 
@@ -78,12 +81,13 @@ type Controller struct {
 //
 // the "operatorNamespace" is used to set "version-mapping" in the correct namespace
 //
-// targetNamespace is the namespace of the managed Deployment. The kubeClient
-// needs to list ReplicaSets there to identify the Deployment's pods.
+// targetNamespace is the namespace of the managed Deployment. The podLister and
+// replicaSetInformer must cover it; the ReplicaSets identify the Deployment's pods.
 func NewController(instanceName, operatorNamespace, targetNamespace, targetOperandVersion, operandNamePrefix, conditionsPrefix string,
 	operatorClient v1helpers.OperatorClient,
 	kubeClient kubernetes.Interface,
 	podLister corev1listers.PodLister,
+	replicaSetInformer appsv1informers.ReplicaSetInformer,
 	informers []factory.Informer,
 	tagetNamespaceInformers []factory.Informer,
 	delegate Delegate,
@@ -100,6 +104,7 @@ func NewController(instanceName, operatorNamespace, targetNamespace, targetOpera
 		operatorClient:         operatorClient,
 		kubeClient:             kubeClient,
 		podsLister:             podLister,
+		replicaSetsLister:      replicaSetInformer.Lister(),
 		delegate:               delegate,
 		versionRecorder:        versionRecorder,
 	}
@@ -112,6 +117,8 @@ func NewController(instanceName, operatorNamespace, targetNamespace, targetOpera
 	return c.WithSync(controllerRef.sync).
 		WithControllerInstanceName(controllerRef.controllerInstanceName).
 		WithInformers(informers...).
+		// The ReplicaSets are only read during sync, Deployment events cover their changes.
+		WithBareInformers(replicaSetInformer.Informer()).
 		ToController(
 			fmt.Sprintf("%sWorkloadController", controllerRef.controllerInstanceName),
 			eventRecorder,
@@ -263,7 +270,7 @@ func (c *Controller) updateOperatorStatus(ctx context.Context, syncCtx factory.S
 			WithReason(progressingCond.Reason).
 			WithMessage(progressingCond.Message)
 
-		degradedCond, recheckAfter, err := c.podFailureTracker.DegradedCondition(ctx, workload, c.podsLister, c.kubeClient.AppsV1(), time.Now())
+		degradedCond, recheckAfter, err := c.podFailureTracker.DegradedCondition(workload, c.podsLister, c.replicaSetsLister, time.Now())
 		if err != nil {
 			errs = append(errs, err)
 		}
