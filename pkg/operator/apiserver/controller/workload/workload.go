@@ -117,8 +117,10 @@ func NewController(instanceName, operatorNamespace, targetNamespace, targetOpera
 	return c.WithSync(controllerRef.sync).
 		WithControllerInstanceName(controllerRef.controllerInstanceName).
 		WithInformers(informers...).
-		// The ReplicaSets are only read during sync, Deployment events cover their changes.
-		WithBareInformers(replicaSetInformer.Informer()).
+		// The ReplicaSets identify the Deployment's pods. Their cache can lag behind the pod
+		// cache, so a ReplicaSet change must trigger another sync, e.g. after a sync caused
+		// by a new pod ran before its ReplicaSet was cached.
+		WithInformers(replicaSetInformer.Informer()).
 		ToController(
 			fmt.Sprintf("%sWorkloadController", controllerRef.controllerInstanceName),
 			eventRecorder,
