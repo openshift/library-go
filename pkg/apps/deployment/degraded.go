@@ -34,13 +34,29 @@ type podUnhealthyStreak struct {
 	earliestReady time.Time
 }
 
-// DegradedCondition reports native rollout timeouts and replica failures. After a
-// completed rollout it also reports zero availability immediately, or partial
-// availability when an owned pod's unhealthy streak exceeds the progress deadline.
-// During an active rollout, zero availability alone is reported by the Available condition.
+// DegradedCondition computes the operator Degraded condition of the deployment.
 //
-// A positive duration requests another evaluation when a deadline expires. If
-// listing pods or ReplicaSets fails, the caller should also surface the error.
+// The condition is True when:
+//   - the deployment has exceeded its progress deadline (reason ProgressDeadlineExceeded),
+//   - replicas are missing and the deployment reports a ReplicaFailure, e.g. exceeded quota
+//     (the reason and message are copied from that condition),
+//   - the latest rollout has completed, replicas are missing, and either no replica is
+//     available or a pod owned by the deployment has been unhealthy for longer than
+//     ProgressDeadlineSeconds (reason UnavailablePod). A pod that recovers only briefly
+//     keeps its unhealthy streak, see PodFailureTracker.
+//
+// Otherwise the condition is False. In particular, pods are not inspected until the
+// latest rollout has completed (Progressing reason NewReplicaSetAvailable): missing
+// replicas during a rollout are reported by the Available and Progressing conditions,
+// and a stuck rollout becomes Degraded once it exceeds its progress deadline. A paused
+// deployment is not considered complete either (Progressing reason DeploymentPaused),
+// so its pods are not inspected while it stays paused.
+//
+// A positive duration means that the condition should be computed again after that time,
+// because a pod deadline expires then and nothing else may trigger a new evaluation.
+//
+// A non-nil error means that pods or ReplicaSets could not be listed. The returned
+// condition is still valid, and the caller should surface the error as well.
 func (t *PodFailureTracker) DegradedCondition(ctx context.Context, deployment *appsv1.Deployment, podsLister corev1listers.PodLister, replicaSets appsclient.ReplicaSetsGetter, now time.Time) (operatorv1.OperatorCondition, time.Duration, error) {
 	if message, timedOut := HasDeploymentTimedOutProgressing(deployment.Status); timedOut {
 		return operatorv1.OperatorCondition{
@@ -68,13 +84,19 @@ func (t *PodFailureTracker) DegradedCondition(ctx context.Context, deployment *a
 	if !HasDeploymentProgressed(deployment.Status) {
 		return degradedAsExpected(), 0, nil
 	}
+
 	t.lock.Lock()
 	defer t.lock.Unlock()
-	// A brief recovery can restore full availability. Keep observing tracked
-	// pods so that their next readiness loss uses the actual recovery time.
+
+	// With no replicas missing, the deployment is not degraded, but pods still need to be
+	// observed while the tracker follows an unhealthy streak: a pod flapping between Ready
+	// and NotReady makes the deployment fully available whenever it is Ready. Recording when
+	// it became Ready lets a quick relapse continue its streak instead of being mistaken
+	// for a long recovery, and lets a pod that stays Ready long enough be forgotten.
 	if !missing && len(t.pods) == 0 {
 		return degradedAsExpected(), 0, nil
 	}
+
 	pods, err := listDeploymentPods(ctx, deployment, podsLister, replicaSets)
 	if err != nil {
 		if missing && deployment.Status.AvailableReplicas == 0 {
@@ -82,7 +104,9 @@ func (t *PodFailureTracker) DegradedCondition(ctx context.Context, deployment *a
 		}
 		return degradedAsExpected(), 0, err
 	}
+
 	failing, recheck := t.evaluatePods(deployment, pods, now)
+	// When no pods are missing, we still need to return after evaluatePods for its side effects.
 	if !missing {
 		return degradedAsExpected(), 0, nil
 	}
@@ -127,14 +151,17 @@ func listDeploymentPods(ctx context.Context, deployment *appsv1.Deployment, pods
 	if err != nil {
 		return nil, err
 	}
+
 	pods, err := podsLister.Pods(deployment.Namespace).List(selector)
 	if err != nil || len(pods) == 0 {
 		return nil, err
 	}
+
 	rsList, err := replicaSets.ReplicaSets(deployment.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
 		return nil, fmt.Errorf("list ReplicaSets for deployment %s/%s: %w", deployment.Namespace, deployment.Name, err)
 	}
+
 	owned := sets.New[types.UID]()
 	for i := range rsList.Items {
 		rs := &rsList.Items[i]
@@ -142,6 +169,7 @@ func listDeploymentPods(ctx context.Context, deployment *appsv1.Deployment, pods
 			owned.Insert(rs.UID)
 		}
 	}
+
 	var active []*corev1.Pod
 	for _, pod := range pods {
 		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
@@ -151,6 +179,7 @@ func listDeploymentPods(ctx context.Context, deployment *appsv1.Deployment, pods
 			active = append(active, pod)
 		}
 	}
+
 	// Keep the status message stable across informer list orderings.
 	sort.Slice(active, func(i, j int) bool { return active[i].Name < active[j].Name })
 	return active, nil
