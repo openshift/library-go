@@ -26,13 +26,6 @@ type PodFailureTracker struct {
 	pods map[types.UID]podUnhealthyStreak
 }
 
-type podUnhealthyStreak struct {
-	since time.Time
-	// earliestReady is the start of the last observed Ready interval, or the
-	// last NotReady observation if we missed the transition to Ready.
-	earliestReady time.Time
-}
-
 // DegradedCondition computes the operator Degraded condition of the deployment.
 //
 // The condition is True when:
@@ -84,6 +77,9 @@ func (t *PodFailureTracker) DegradedCondition(deployment *appsv1.Deployment, pod
 		return degradedAsExpected(), 0, nil
 	}
 
+	// Hold the lock while listing pods so that each evaluation applies its pod
+	// snapshot to the tracker atomically and concurrent evaluations cannot apply
+	// an older snapshot after a newer one.
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
@@ -104,7 +100,7 @@ func (t *PodFailureTracker) DegradedCondition(deployment *appsv1.Deployment, pod
 		return degradedAsExpected(), 0, err
 	}
 
-	failing, recheck := t.evaluatePods(deployment, pods, now)
+	failing, recheck := t.evaluatePodsUnsafe(deployment, pods, now)
 	// When no pods are missing, we still need to return after evaluatePods for its side effects.
 	if !missing {
 		return degradedAsExpected(), 0, nil
@@ -183,10 +179,8 @@ func listDeploymentPods(deployment *appsv1.Deployment, podsLister corev1listers.
 	return active, nil
 }
 
-// Deadlines are exclusive, so schedule the check just after the boundary.
-const recheckMargin = time.Second
-
-func (t *PodFailureTracker) evaluatePods(deployment *appsv1.Deployment, pods []*corev1.Pod, now time.Time) (failing bool, recheck time.Duration) {
+// evaluatePodsUnsafe must be called with the tracker lock acquired.
+func (t *PodFailureTracker) evaluatePodsUnsafe(deployment *appsv1.Deployment, pods []*corev1.Pod, now time.Time) (failing bool, recheck time.Duration) {
 	deadline := time.Duration(ptr.Deref(deployment.Spec.ProgressDeadlineSeconds, 600)) * time.Second
 	minReady := time.Duration(deployment.Spec.MinReadySeconds) * time.Second
 	next := make(map[types.UID]podUnhealthyStreak)
@@ -204,6 +198,16 @@ func (t *PodFailureTracker) evaluatePods(deployment *appsv1.Deployment, pods []*
 	t.pods = next
 	return failing, recheck
 }
+
+type podUnhealthyStreak struct {
+	since time.Time
+	// earliestReady is the start of the last observed Ready interval, or the
+	// last NotReady observation if we missed the transition to Ready.
+	earliestReady time.Time
+}
+
+// Deadlines are exclusive, so schedule the check just after the boundary.
+const recheckMargin = time.Second
 
 func (s *podUnhealthyStreak) observe(pod *corev1.Pod, now time.Time, deadline, minReady time.Duration) (bool, time.Duration) {
 	ready := findPodReadyCondition(pod)
@@ -225,6 +229,7 @@ func (s *podUnhealthyStreak) observe(pod *corev1.Pod, now time.Time, deadline, m
 		// Even an old pod can recover from a single missed readiness probe.
 		return false, 0
 	}
+
 	// Informer updates can coalesce. If an entire stable interval could have
 	// elapsed before this new Ready transition, give the pod a fresh start.
 	readySince := ready.LastTransitionTime.Time
@@ -233,10 +238,12 @@ func (s *podUnhealthyStreak) observe(pod *corev1.Pod, now time.Time, deadline, m
 		*s = podUnhealthyStreak{}
 		return false, 0
 	}
+
 	s.earliestReady = readySince
 	if readyFor >= minReady {
 		return false, 0
 	}
+
 	// The streak can cross its deadline or the pod can become available,
 	// whichever happens first. Neither transition requires a pod event.
 	failing, after := s.atDeadline(now, deadline)
