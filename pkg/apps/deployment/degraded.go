@@ -23,7 +23,8 @@ import (
 // Its zero value is ready to use. A process restart loses the history of brief recoveries.
 type PodFailureTracker struct {
 	lock sync.Mutex
-	pods map[types.UID]podUnhealthyStreak
+	// streaks holds the unhealthy streaks of the deployment's pods, by pod UID.
+	streaks map[types.UID]podUnhealthyStreak
 }
 
 // DegradedCondition computes the operator Degraded condition of the deployment.
@@ -59,8 +60,8 @@ func (t *PodFailureTracker) DegradedCondition(deployment *appsv1.Deployment, pod
 		}, 0, nil
 	}
 
-	missing := deployment.Status.AvailableReplicas < ptr.Deref(deployment.Spec.Replicas, 1)
-	if missing {
+	replicasMissing := deployment.Status.AvailableReplicas < ptr.Deref(deployment.Spec.Replicas, 1)
+	if replicasMissing {
 		for _, cond := range deployment.Status.Conditions {
 			if cond.Type == appsv1.DeploymentReplicaFailure && cond.Status == corev1.ConditionTrue {
 				return operatorv1.OperatorCondition{
@@ -88,21 +89,21 @@ func (t *PodFailureTracker) DegradedCondition(deployment *appsv1.Deployment, pod
 	// and NotReady makes the deployment fully available whenever it is Ready. Recording when
 	// it became Ready lets a quick relapse continue its streak instead of being mistaken
 	// for a long recovery, and lets a pod that stays Ready long enough be forgotten.
-	if !missing && len(t.pods) == 0 {
+	if !replicasMissing && len(t.streaks) == 0 {
 		return degradedAsExpected(), 0, nil
 	}
 
 	pods, err := listDeploymentPods(deployment, podsLister, replicaSetsLister)
 	if err != nil {
-		if missing && deployment.Status.AvailableReplicas == 0 {
+		if replicasMissing && deployment.Status.AvailableReplicas == 0 {
 			return degradedUnavailablePod(deployment, nil), 0, err
 		}
 		return degradedAsExpected(), 0, err
 	}
 
-	failing, recheck := t.evaluatePodsUnsafe(deployment, pods, now)
-	// When no pods are missing, we still need to return after evaluatePods for its side effects.
-	if !missing {
+	failing, recheckAfter := t.evaluatePodsUnsafe(deployment, pods, now)
+	// When no replicas are missing, evaluatePodsUnsafe is only called for its side effects.
+	if !replicasMissing {
 		return degradedAsExpected(), 0, nil
 	}
 	if deployment.Status.AvailableReplicas == 0 || failing {
@@ -110,9 +111,9 @@ func (t *PodFailureTracker) DegradedCondition(deployment *appsv1.Deployment, pod
 		if len(pods) == 0 {
 			messages = []string{"no active pods owned by this deployment"}
 		}
-		return degradedUnavailablePod(deployment, messages), recheck, nil
+		return degradedUnavailablePod(deployment, messages), recheckAfter, nil
 	}
-	return degradedAsExpected(), recheck, nil
+	return degradedAsExpected(), recheckAfter, nil
 }
 
 func degradedUnavailablePod(deployment *appsv1.Deployment, containerMessages []string) operatorv1.OperatorCondition {
@@ -179,86 +180,130 @@ func listDeploymentPods(deployment *appsv1.Deployment, podsLister corev1listers.
 	return active, nil
 }
 
-// evaluatePodsUnsafe must be called with the tracker lock acquired.
-func (t *PodFailureTracker) evaluatePodsUnsafe(deployment *appsv1.Deployment, pods []*corev1.Pod, now time.Time) (failing bool, recheck time.Duration) {
-	deadline := time.Duration(ptr.Deref(deployment.Spec.ProgressDeadlineSeconds, 600)) * time.Second
+// evaluatePodsUnsafe updates the streaks with the current state of the pods. It returns
+// whether any pod is failing and, if positive, the shortest time after which that may
+// change without any pod event. It must be called with the tracker lock acquired.
+func (t *PodFailureTracker) evaluatePodsUnsafe(deployment *appsv1.Deployment, pods []*corev1.Pod, now time.Time) (failing bool, recheckAfter time.Duration) {
+	progressDeadline := time.Duration(ptr.Deref(deployment.Spec.ProgressDeadlineSeconds, 600)) * time.Second
 	minReady := time.Duration(deployment.Spec.MinReadySeconds) * time.Second
-	next := make(map[types.UID]podUnhealthyStreak)
+
+	// Rebuild the streaks from the listed pods, so that pods that are gone are forgotten.
+	nextStreaks := make(map[types.UID]podUnhealthyStreak)
 	for _, pod := range pods {
-		streak := t.pods[pod.UID]
-		podFailing, after := streak.observe(pod, now, deadline, minReady)
-		if !streak.since.IsZero() {
-			next[pod.UID] = streak
+		streak := t.streaks[pod.UID]
+		podFailing, podRecheckAfter := streak.observe(pod, now, progressDeadline, minReady)
+		if streak.tracked() {
+			nextStreaks[pod.UID] = streak
 		}
 		failing = failing || podFailing
-		if after > 0 && (recheck == 0 || after < recheck) {
-			recheck = after
+		if podRecheckAfter > 0 && (recheckAfter == 0 || podRecheckAfter < recheckAfter) {
+			recheckAfter = podRecheckAfter
 		}
 	}
-	t.pods = next
-	return failing, recheck
+	t.streaks = nextStreaks
+	return failing, recheckAfter
 }
 
+// podUnhealthyStreak tracks a period during which a pod has not been reliably Ready.
+// A streak survives brief recoveries, so that a pod flapping between Ready and NotReady
+// keeps a single streak and is eventually reported as failing. A pod that may have
+// stayed Ready for a whole progress deadline gets a fresh start.
 type podUnhealthyStreak struct {
-	since time.Time
-	// earliestReady is the start of the last observed Ready interval, or the
-	// last NotReady observation if we missed the transition to Ready.
-	earliestReady time.Time
+	// start is when the pod became NotReady without having recovered for a whole
+	// progress deadline since. The zero value means that the pod is not tracked.
+	start time.Time
+	// lastKnownUnhealthy is the latest time the pod is known to have been unhealthy:
+	// the last observation of the pod being NotReady, or the start of a Ready interval
+	// observed since. Observations are snapshots and can miss transitions, so the time
+	// between lastKnownUnhealthy and the pod's next transition is an upper bound on how
+	// long the pod could have been healthy in between.
+	lastKnownUnhealthy time.Time
 }
 
 // Deadlines are exclusive, so schedule the check just after the boundary.
 const recheckMargin = time.Second
 
-func (s *podUnhealthyStreak) observe(pod *corev1.Pod, now time.Time, deadline, minReady time.Duration) (bool, time.Duration) {
+func (s *podUnhealthyStreak) tracked() bool {
+	return !s.start.IsZero()
+}
+
+// observe updates the streak with the current state of the pod. It returns whether the
+// pod is failing and, if positive, after how long the result may change without any
+// pod event, so that the caller can evaluate the pod again by then.
+func (s *podUnhealthyStreak) observe(pod *corev1.Pod, now time.Time, progressDeadline, minReady time.Duration) (failing bool, recheckAfter time.Duration) {
 	ready := findPodReadyCondition(pod)
 	if ready == nil || ready.Status != corev1.ConditionTrue {
-		transition := pod.CreationTimestamp.Time
-		if ready != nil && ready.LastTransitionTime.After(transition) {
-			transition = ready.LastTransitionTime.Time
+		// The pod is not Ready. Its current NotReady period began at the last Ready
+		// condition transition, or at pod creation if that is later or the pod has
+		// no Ready condition yet.
+		notReadySince := pod.CreationTimestamp.Time
+		if ready != nil && ready.LastTransitionTime.After(notReadySince) {
+			notReadySince = ready.LastTransitionTime.Time
 		}
-		// With no observed Ready transition, the gap between NotReady
-		// observations bounds how long a recovery could have lasted.
-		if s.since.IsZero() || transition.Sub(s.earliestReady) >= deadline || transition.Before(s.since) {
-			s.since = transition
+
+		// If the pod could have been healthy for a whole progress deadline since it was
+		// last known unhealthy, this is a new failure rather than flapping. When the pod
+		// stayed NotReady since the last observation, notReadySince is before
+		// lastKnownUnhealthy, so this is false.
+		mayHaveRecovered := notReadySince.Sub(s.lastKnownUnhealthy) >= progressDeadline
+		// The pod may report being NotReady since earlier than the tracked start.
+		notReadyLonger := notReadySince.Before(s.start)
+		if !s.tracked() || mayHaveRecovered || notReadyLonger {
+			s.start = notReadySince
 		}
-		s.earliestReady = now
-		return s.atDeadline(now, deadline)
+		s.lastKnownUnhealthy = now
+		return s.checkDeadline(now, progressDeadline)
 	}
 
-	if s.since.IsZero() {
-		// Even an old pod can recover from a single missed readiness probe.
+	if !s.tracked() {
+		// A Ready pod that is not tracked is never failing, even while it waits for
+		// MinReadySeconds, e.g. after a single missed readiness probe that no
+		// observation caught.
 		return false, 0
 	}
 
-	// Informer updates can coalesce. If an entire stable interval could have
-	// elapsed before this new Ready transition, give the pod a fresh start.
+	// The pod is Ready again within a tracked streak. Forget the streak if the pod has
+	// stayed Ready for a whole progress deadline, or if a whole progress deadline could
+	// have passed between the last time it was known unhealthy and this Ready transition.
+	// Observations can miss a stable Ready interval followed by another brief failure,
+	// so the pod gets the benefit of the doubt.
 	readySince := ready.LastTransitionTime.Time
 	readyFor := now.Sub(readySince)
-	if readyFor >= deadline || readySince.Sub(s.earliestReady) >= deadline {
+	stayedReady := readyFor >= progressDeadline
+	mayHaveRecovered := readySince.Sub(s.lastKnownUnhealthy) >= progressDeadline
+	if stayedReady || mayHaveRecovered {
 		*s = podUnhealthyStreak{}
 		return false, 0
 	}
 
-	s.earliestReady = readySince
+	// The pod was unhealthy until this Ready interval started, so a quick relapse
+	// continues the streak.
+	s.lastKnownUnhealthy = readySince
 	if readyFor >= minReady {
+		// The pod counts as available. If it fails again, the deployment's available
+		// replicas change, which triggers a new evaluation.
 		return false, 0
 	}
 
-	// The streak can cross its deadline or the pod can become available,
-	// whichever happens first. Neither transition requires a pod event.
-	failing, after := s.atDeadline(now, deadline)
+	// The pod is Ready but not available yet because of MinReadySeconds, so it is
+	// failing once the streak exceeds the progress deadline. The streak can cross the
+	// deadline or the pod can become available, whichever happens first. Neither
+	// requires a pod event, so request an evaluation at the earlier one.
+	failing, untilDeadline := s.checkDeadline(now, progressDeadline)
 	untilAvailable := minReady - readyFor
 	if failing {
 		return true, untilAvailable
 	}
-	if after >= untilAvailable {
+	if untilDeadline >= untilAvailable {
 		return false, 0
 	}
-	return false, after
+	return false, untilDeadline
 }
 
-func (s *podUnhealthyStreak) atDeadline(now time.Time, deadline time.Duration) (bool, time.Duration) {
-	remaining := s.since.Add(deadline).Sub(now)
+// checkDeadline returns whether the streak has exceeded the progress deadline and,
+// if not, the time until it does plus recheckMargin.
+func (s *podUnhealthyStreak) checkDeadline(now time.Time, progressDeadline time.Duration) (exceeded bool, untilExceeded time.Duration) {
+	remaining := s.start.Add(progressDeadline).Sub(now)
 	if remaining < 0 {
 		return true, 0
 	}
