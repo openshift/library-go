@@ -283,14 +283,14 @@ func TestEffectiveSpecModesResolveAllCertificateTypes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ResolveCertificateConfig() error = %v", err)
 				}
-				wantCA := mustECDSA(crypto.P384)
-				wantDefault := mustECDSA(crypto.P256)
+				wantCA := ecdsaKeySpec(crypto.P384)
+				wantDefault := ecdsaKeySpec(crypto.P256)
 				want := wantDefault
 				if ct.certType == CertificateTypeCA {
 					want = wantCA
 				}
-				if got := unwrapSelfCheck(t, cfg.Key); got != want {
-					t.Errorf("Key = %+v, want %+v", got, want)
+				if cfg.Key != want {
+					t.Errorf("Key = %+v, want %+v", cfg.Key, want)
 				}
 			})
 		}
@@ -319,29 +319,29 @@ func TestEffectiveSpecCustomModeResolvesAllCertificateTypes(t *testing.T) {
 	testCases := []struct {
 		name     string
 		certType CertificateType
-		want     crypto.KeyPairGenerator
+		want     crypto.KeySpec
 	}{
 		{
 			name:     "ca uses signer override",
 			certType: CertificateTypeCA,
-			want:     mustECDSA(crypto.P521),
+			want:     ecdsaKeySpec(crypto.P521),
 		},
 		{
 			name:     "server uses serving override",
 			certType: CertificateTypeServer,
-			want:     mustRSA(4096),
+			want:     rsaKeySpec(4096),
 		},
 		{
 			name:     "client uses client override",
 			certType: CertificateTypeClient,
-			want:     mustECDSA(crypto.P384),
+			want:     ecdsaKeySpec(crypto.P384),
 		},
 		// Peer is the stronger of server (RSA 4096) and client (P-384):
 		// RSA 4096 has 128 security bits, P-384 has 192, so P-384 wins.
 		{
 			name:     "peer resolves stronger of mapped server and client",
 			certType: CertificateTypePeer,
-			want:     mustECDSA(crypto.P384),
+			want:     ecdsaKeySpec(crypto.P384),
 		},
 	}
 	for _, tc := range testCases {
@@ -350,8 +350,8 @@ func TestEffectiveSpecCustomModeResolvesAllCertificateTypes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveCertificateConfig() error = %v", err)
 			}
-			if got := unwrapSelfCheck(t, cfg.Key); got != tc.want {
-				t.Errorf("Key = %+v, want %+v", got, tc.want)
+			if cfg.Key != tc.want {
+				t.Errorf("Key = %+v, want %+v", cfg.Key, tc.want)
 			}
 		})
 	}

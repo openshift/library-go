@@ -34,7 +34,7 @@ func TestResolveKeyConfig(t *testing.T) {
 		name    string
 		keys    configv1alpha1.PKIKeyPolicy
 		keyName string
-		want    crypto.KeyPairGenerator
+		want    crypto.KeySpec
 		wantOK  bool
 		wantErr string // empty means no error expected
 	}{
@@ -42,14 +42,14 @@ func TestResolveKeyConfig(t *testing.T) {
 			name:    "configured key resolves to its generator",
 			keys:    keys(namedKey("openshift.io/test.signer", ecdsaP384)),
 			keyName: "openshift.io/test.signer",
-			want:    mustECDSA(crypto.P384),
+			want:    ecdsaKeySpec(crypto.P384),
 			wantOK:  true,
 		},
 		{
 			name:    "rsa key resolves to its generator",
 			keys:    keys(namedKey("openshift.io/test.signer", rsa3072)),
 			keyName: "openshift.io/test.signer",
-			want:    mustRSA(3072),
+			want:    rsaKeySpec(3072),
 			wantOK:  true,
 		},
 		{
@@ -86,7 +86,7 @@ func TestResolveKeyConfig(t *testing.T) {
 			name:    "invalid non-matching entry is ignored",
 			keys:    keys(namedKey("openshift.io/other.signer", rsa1024), namedKey("openshift.io/test.signer", ecdsaP384)),
 			keyName: "openshift.io/test.signer",
-			want:    mustECDSA(crypto.P384),
+			want:    ecdsaKeySpec(crypto.P384),
 			wantOK:  true,
 		},
 		{
@@ -96,7 +96,7 @@ func TestResolveKeyConfig(t *testing.T) {
 			name:    "duplicate names use the first match",
 			keys:    keys(namedKey("openshift.io/test.signer", rsa3072), namedKey("openshift.io/test.signer", ecdsaP384)),
 			keyName: "openshift.io/test.signer",
-			want:    mustRSA(3072),
+			want:    rsaKeySpec(3072),
 			wantOK:  true,
 		},
 		{
@@ -127,7 +127,7 @@ func TestResolveKeyConfig(t *testing.T) {
 					t.Errorf("ResolveKeyConfig() error = %q, want it to contain %q", err.Error(), tc.wantErr)
 				}
 				// An error is never accompanied by a usable config.
-				if ok || cfg.Key != nil {
+				if ok || cfg.Key != (crypto.KeySpec{}) {
 					t.Errorf("ResolveKeyConfig() ok = %v, cfg.Key = %+v on error; want false and the zero value", ok, cfg.Key)
 				}
 				return
@@ -145,7 +145,7 @@ func TestResolveKeyConfig(t *testing.T) {
 				return
 			}
 			// The zero-value contract: cfg is valid only when ok is true.
-			if cfg.Key != nil {
+			if cfg.Key != (crypto.KeySpec{}) {
 				t.Errorf("Key = %+v, want the zero value when ok is false", cfg.Key)
 			}
 		})

@@ -3,6 +3,8 @@ package pki
 import (
 	"testing"
 
+	"github.com/openshift/library-go/pkg/crypto"
+
 	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
 	"k8s.io/apimachinery/pkg/api/equality"
 )
@@ -23,8 +25,8 @@ func TestDefaultPKIProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveCertificateConfig() error = %v", err)
 	}
-	if got := unwrapSelfCheck(t, cfg.Key); got != mustECDSA("P384") {
-		t.Errorf("CA key = %+v, want ECDSA P384", got)
+	if cfg.Key != ecdsaKeySpec(crypto.P384) {
+		t.Errorf("CA key = %+v, want ECDSA P384", cfg.Key)
 	}
 	if p := DefaultPKIProfile(); p.Defaults.Key.Algorithm != configv1alpha1.PKIKeyAlgorithmECDSA {
 		t.Errorf("defaults algorithm = %v, want ECDSA", p.Defaults.Key.Algorithm)

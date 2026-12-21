@@ -1,7 +1,6 @@
 package pki
 
 import (
-	gocrypto "crypto"
 	"fmt"
 
 	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
@@ -12,8 +11,9 @@ import (
 // certificate. Currently contains key configuration; will grow as the PKI API
 // expands to include additional certificate properties.
 type ResolvedCertificateConfig struct {
-	// Key is the resolved key pair generator.
-	Key crypto.KeyPairGenerator
+	// Key is the resolved key specification. Obtain the generator for it
+	// with Key.KeyPairGenerator at the point where a key is generated.
+	Key crypto.KeySpec
 }
 
 // ResolveCertificateConfig resolves the effective certificate configuration
@@ -39,19 +39,13 @@ type ResolvedCertificateConfig struct {
 // For CertificateTypePeer with no matching named entry, the resolved key is
 // the stronger of the server and client resolutions.
 func ResolveCertificateConfig(policy configv1alpha1.PKICertificatePolicy, certType CertificateType, name string) (cfg ResolvedCertificateConfig, err error) {
-	defer func() {
-		if err == nil && cfg.Key != nil {
-			cfg.Key = selfCheckingKeyPairGenerator{inner: cfg.Key}
-		}
-	}()
-
 	if policy.Defaults.Key.Algorithm == "" {
 		return ResolvedCertificateConfig{}, fmt.Errorf("resolving %s certificate %q: certificates.defaults.key.algorithm is required", certType, name)
 	}
 	// Validate the required defaults up front so an invalid resource fails
 	// uniformly for every certificate type instead of degrading partially
 	// (only the categories without an override).
-	if _, err := KeyPairGeneratorFromAPI(policy.Defaults.Key); err != nil {
+	if _, err := KeySpecFromAPI(policy.Defaults.Key); err != nil {
 		return ResolvedCertificateConfig{}, fmt.Errorf("resolving %s certificate %q: invalid certificates.defaults.key: %w", certType, name, err)
 	}
 
@@ -61,11 +55,11 @@ func ResolveCertificateConfig(policy configv1alpha1.PKICertificatePolicy, certTy
 	// through to the category override, then the defaults.
 	if name != "" {
 		if named := findNamedCertificateConfig(policy.NamedCertificates, name); named != nil && named.Key.Algorithm != "" {
-			g, err := KeyPairGeneratorFromAPI(named.Key)
+			spec, err := KeySpecFromAPI(named.Key)
 			if err != nil {
 				return ResolvedCertificateConfig{}, err
 			}
-			return ResolvedCertificateConfig{Key: g}, nil
+			return ResolvedCertificateConfig{Key: spec}, nil
 		}
 	}
 
@@ -90,11 +84,11 @@ func resolveKeyConfig(defaults configv1alpha1.PKIDefaultCertificateConfig, overr
 	if override.Key.Algorithm != "" {
 		apiKey = override.Key
 	}
-	g, err := KeyPairGeneratorFromAPI(apiKey)
+	spec, err := KeySpecFromAPI(apiKey)
 	if err != nil {
 		return ResolvedCertificateConfig{}, err
 	}
-	return ResolvedCertificateConfig{Key: g}, nil
+	return ResolvedCertificateConfig{Key: spec}, nil
 }
 
 // resolvePeerKeyConfig resolves both the server and client configs and
@@ -110,11 +104,9 @@ func resolvePeerKeyConfig(policy configv1alpha1.PKICertificatePolicy) (ResolvedC
 	if err != nil {
 		return ResolvedCertificateConfig{}, fmt.Errorf("resolving client config for peer: %w", err)
 	}
-	key, err := crypto.StrongerKeyPairGenerator(serverCfg.Key, clientCfg.Key)
-	if err != nil {
-		return ResolvedCertificateConfig{}, fmt.Errorf("resolving peer key: %w", err)
-	}
-	return ResolvedCertificateConfig{Key: key}, nil
+	return ResolvedCertificateConfig{
+		Key: crypto.StrongerKeySpec(serverCfg.Key, clientCfg.Key),
+	}, nil
 }
 
 // findNamedCertificateConfig returns the first namedCertificates entry whose
@@ -128,28 +120,4 @@ func findNamedCertificateConfig(namedCertificates []configv1alpha1.PKINamedCerti
 		}
 	}
 	return nil
-}
-
-// selfCheckingKeyPairGenerator wraps a KeyPairGenerator and returns an error if a generated key
-// would not satisfy the generator's Matches method. Any KeyPairGenerator must return a nil error
-// from Matches for a key that it generates, therefore if selfCheckingKeyPairGenerator returns a
-// non-nil error from GenerateKeyPair, there is a bug in the wrapped KeyPairGenerator
-// implementation.
-type selfCheckingKeyPairGenerator struct {
-	inner crypto.KeyPairGenerator
-}
-
-func (g selfCheckingKeyPairGenerator) GenerateKeyPair() (gocrypto.PublicKey, gocrypto.PrivateKey, error) {
-	pub, priv, err := g.inner.GenerateKeyPair()
-	if err != nil {
-		return nil, nil, err
-	}
-	if matchErr := g.inner.Matches(pub); matchErr != nil {
-		return nil, nil, fmt.Errorf("%T generated a key that does not match its own configuration: %w", g.inner, matchErr)
-	}
-	return pub, priv, nil
-}
-
-func (g selfCheckingKeyPairGenerator) Matches(pub gocrypto.PublicKey) error {
-	return g.inner.Matches(pub)
 }

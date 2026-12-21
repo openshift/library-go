@@ -5,20 +5,21 @@ import (
 	"github.com/openshift/library-go/pkg/crypto"
 )
 
-// mustRSA returns an RSA generator for tests, panicking on an invalid size.
-// Tests also use generators as key expectations, checked with Matches.
-func mustRSA(bits int) crypto.KeyPairGenerator {
-	g, err := crypto.NewRSAKeyPairGenerator(bits)
-	if err != nil {
-		panic(err)
-	}
-	return g
+// rsaKeySpec returns an RSA key spec for tests. Tests use specs as key
+// expectations, checked with KeySpec.Matches.
+func rsaKeySpec(bits int) crypto.KeySpec {
+	return crypto.KeySpec{Algorithm: crypto.RSAKeyAlgorithm, RSABits: bits}
 }
 
-// mustECDSA returns an ECDSA generator for tests, panicking on an invalid
-// curve.
-func mustECDSA(curve crypto.ECDSACurve) crypto.KeyPairGenerator {
-	g, err := crypto.NewECDSAKeyPairGenerator(curve)
+// ecdsaKeySpec returns an ECDSA key spec for tests.
+func ecdsaKeySpec(curve crypto.ECDSACurve) crypto.KeySpec {
+	return crypto.KeySpec{Algorithm: crypto.ECDSAKeyAlgorithm, ECDSACurve: curve}
+}
+
+// mustGenerator returns the generator for spec, panicking if spec is invalid.
+// It is for tests whose specs are known valid.
+func mustGenerator(spec crypto.KeySpec) crypto.KeyPairGenerator {
+	g, err := spec.KeyPairGenerator()
 	if err != nil {
 		panic(err)
 	}
