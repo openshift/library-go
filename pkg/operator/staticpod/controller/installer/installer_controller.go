@@ -3,6 +3,7 @@ package installer
 import (
 	"context"
 	_ "embed"
+	stderrors "errors"
 	"fmt"
 	"math"
 	"os"
@@ -93,12 +94,14 @@ type InstallerController struct {
 
 	operatorClient OperatorClient
 
-	configMapsGetter corev1client.ConfigMapsGetter
-	secretsGetter    corev1client.SecretsGetter
-	podsGetter       corev1client.PodsGetter
-	nodeLister       corev1listers.NodeLister
-	eventRecorder    events.Recorder
-	now              func() time.Time // for test plumbing
+	configMapClient corev1client.ConfigMapInterface
+	secretClient    corev1client.SecretInterface
+	configMapLister corev1listers.ConfigMapNamespaceLister
+	secretLister    corev1listers.SecretNamespaceLister
+	podsGetter      corev1client.PodsGetter
+	nodeLister      corev1listers.NodeLister
+	eventRecorder   events.Recorder
+	now             func() time.Time // for test plumbing
 
 	// installerPodImageFn returns the image name for the installer pod
 	installerPodImageFn func() string
@@ -175,7 +178,9 @@ type UnrevisionedResource struct {
 	Optional bool
 }
 
-// NewInstallerController creates a new installer controller.
+// NewInstallerController creates an installer controller using the supplied
+// getters. It is retained for existing callers; new static pod code should use
+// NewInstallerControllerWithClientsAndListers.
 func NewInstallerController(
 	instanceName, targetNamespace, staticPodName string,
 	configMaps []revision.RevisionResource,
@@ -189,6 +194,84 @@ func NewInstallerController(
 	podsGetter corev1client.PodsGetter,
 	eventRecorder events.Recorder,
 ) *InstallerController {
+	return newInstallerController(
+		instanceName,
+		targetNamespace,
+		staticPodName,
+		configMaps,
+		secrets,
+		command,
+		kubeInformersForTargetNamespace,
+		kubeInformersClusterScoped,
+		operatorClient,
+		installerResourceAccessors{
+			configMapClient: configMapsGetter.ConfigMaps(targetNamespace),
+			secretClient:    secretsGetter.Secrets(targetNamespace),
+		},
+		podsGetter,
+		eventRecorder,
+	)
+}
+
+// NewInstallerControllerWithClientsAndListers creates an installer controller
+// whose cache reads and API requests are explicit. A cache miss is checked
+// against the API only to detect an informer cache inconsistency; the live
+// object is never used to continue reconciliation.
+func NewInstallerControllerWithClientsAndListers(
+	instanceName, targetNamespace, staticPodName string,
+	configMaps []revision.RevisionResource,
+	secrets []revision.RevisionResource,
+	command []string,
+	kubeInformersForTargetNamespace informers.SharedInformerFactory,
+	kubeInformersClusterScoped informers.SharedInformerFactory,
+	operatorClient v1helpers.StaticPodOperatorClient,
+	configMapClient corev1client.ConfigMapInterface,
+	configMapLister corev1listers.ConfigMapNamespaceLister,
+	secretClient corev1client.SecretInterface,
+	secretLister corev1listers.SecretNamespaceLister,
+	podsGetter corev1client.PodsGetter,
+	eventRecorder events.Recorder,
+) *InstallerController {
+	return newInstallerController(
+		instanceName,
+		targetNamespace,
+		staticPodName,
+		configMaps,
+		secrets,
+		command,
+		kubeInformersForTargetNamespace,
+		kubeInformersClusterScoped,
+		operatorClient,
+		installerResourceAccessors{
+			configMapClient: configMapClient,
+			configMapLister: configMapLister,
+			secretClient:    secretClient,
+			secretLister:    secretLister,
+		},
+		podsGetter,
+		eventRecorder,
+	)
+}
+
+type installerResourceAccessors struct {
+	configMapClient corev1client.ConfigMapInterface
+	secretClient    corev1client.SecretInterface
+	configMapLister corev1listers.ConfigMapNamespaceLister
+	secretLister    corev1listers.SecretNamespaceLister
+}
+
+func newInstallerController(
+	instanceName, targetNamespace, staticPodName string,
+	configMaps []revision.RevisionResource,
+	secrets []revision.RevisionResource,
+	command []string,
+	kubeInformersForTargetNamespace informers.SharedInformerFactory,
+	kubeInformersClusterScoped informers.SharedInformerFactory,
+	operatorClient v1helpers.StaticPodOperatorClient,
+	accessors installerResourceAccessors,
+	podsGetter corev1client.PodsGetter,
+	eventRecorder events.Recorder,
+) *InstallerController {
 	c := &InstallerController{
 		controllerInstanceName: factory.ControllerInstanceName(instanceName, "Installer"),
 		targetNamespace:        targetNamespace,
@@ -197,13 +280,15 @@ func NewInstallerController(
 		secrets:                secrets,
 		command:                command,
 
-		operatorClient:   operatorClient,
-		configMapsGetter: configMapsGetter,
-		secretsGetter:    secretsGetter,
-		podsGetter:       podsGetter,
-		nodeLister:       kubeInformersClusterScoped.Core().V1().Nodes().Lister(),
-		eventRecorder:    eventRecorder.WithComponentSuffix("installer-controller"),
-		now:              time.Now,
+		operatorClient:  operatorClient,
+		configMapClient: accessors.configMapClient,
+		secretClient:    accessors.secretClient,
+		configMapLister: accessors.configMapLister,
+		secretLister:    accessors.secretLister,
+		podsGetter:      podsGetter,
+		nodeLister:      kubeInformersClusterScoped.Core().V1().Nodes().Lister(),
+		eventRecorder:   eventRecorder.WithComponentSuffix("installer-controller"),
+		now:             time.Now,
 		startupMonitorEnabled: func() (bool, error) {
 			return false, nil
 		},
@@ -220,7 +305,7 @@ func NewInstallerController(
 	c.factory = factory.New().
 		WithInformers(
 			operatorClient.Informer(),
-			// informers are needed here because their Getter are cached lister based
+			// ConfigMap and Secret listers are used to validate resource visibility.
 			kubeInformersForTargetNamespace.Core().V1().Pods().Informer(),
 			kubeInformersForTargetNamespace.Core().V1().ConfigMaps().Informer(),
 			kubeInformersForTargetNamespace.Core().V1().Secrets().Informer(),
@@ -1014,9 +1099,59 @@ func (c *InstallerController) ensureInstallerPod(ctx context.Context, operatorSp
 	return err
 }
 
+func (c *InstallerController) getConfigMap(ctx context.Context, name string) (*corev1.ConfigMap, error) {
+	if c.configMapLister == nil {
+		return c.configMapClient.Get(ctx, name, metav1.GetOptions{})
+	}
+
+	configMap, err := c.configMapLister.Get(name)
+	if !apierrors.IsNotFound(err) {
+		return configMap, err
+	}
+
+	_, liveErr := c.configMapClient.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case liveErr == nil:
+		return nil, informerCacheInconsistencyError{resource: fmt.Sprintf("configmap %s/%s", c.targetNamespace, name)}
+	case apierrors.IsNotFound(liveErr):
+		return nil, err
+	default:
+		return nil, fmt.Errorf("unable to verify informer cache miss for configmap %s/%s: %w", c.targetNamespace, name, liveErr)
+	}
+}
+
+func (c *InstallerController) getSecret(ctx context.Context, name string) (*corev1.Secret, error) {
+	if c.secretLister == nil {
+		return c.secretClient.Get(ctx, name, metav1.GetOptions{})
+	}
+
+	secret, err := c.secretLister.Get(name)
+	if !apierrors.IsNotFound(err) {
+		return secret, err
+	}
+
+	_, liveErr := c.secretClient.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case liveErr == nil:
+		return nil, informerCacheInconsistencyError{resource: fmt.Sprintf("secret %s/%s", c.targetNamespace, name)}
+	case apierrors.IsNotFound(liveErr):
+		return nil, err
+	default:
+		return nil, fmt.Errorf("unable to verify informer cache miss for secret %s/%s: %w", c.targetNamespace, name, liveErr)
+	}
+}
+
+type informerCacheInconsistencyError struct {
+	resource string
+}
+
+func (e informerCacheInconsistencyError) Error() string {
+	return fmt.Sprintf("%s exists in the API but is missing from the informer cache", e.resource)
+}
+
 func (c *InstallerController) setOwnerRefs(ctx context.Context, revision int32) ([]metav1.OwnerReference, error) {
 	ownerReferences := []metav1.OwnerReference{}
-	statusConfigMap, err := c.configMapsGetter.ConfigMaps(c.targetNamespace).Get(ctx, fmt.Sprintf("revision-status-%d", revision), metav1.GetOptions{})
+	statusConfigMap, err := c.getConfigMap(ctx, fmt.Sprintf("revision-status-%d", revision))
 	if err == nil {
 		ownerReferences = append(ownerReferences, metav1.OwnerReference{
 			APIVersion: "v1",
@@ -1039,12 +1174,14 @@ func (c InstallerController) ensureSecretRevisionResourcesExists(ctx context.Con
 			continue
 		}
 		name := fmt.Sprintf("%s-%d", secret.Name, latestRevisionNumber)
-		_, err := c.secretsGetter.Secrets(c.targetNamespace).Get(ctx, name, metav1.GetOptions{})
+		_, err := c.getSecret(ctx, name)
 		if err == nil {
 			continue
 		}
 		if apierrors.IsNotFound(err) {
 			missing.Insert(name)
+		} else {
+			return fmt.Errorf("secret/%s: %w", name, err)
 		}
 	}
 	if missing.Len() == 0 {
@@ -1060,12 +1197,14 @@ func (c InstallerController) ensureConfigMapRevisionResourcesExists(ctx context.
 			continue
 		}
 		name := fmt.Sprintf("%s-%d", config.Name, latestRevisionNumber)
-		_, err := c.configMapsGetter.ConfigMaps(c.targetNamespace).Get(ctx, name, metav1.GetOptions{})
+		_, err := c.getConfigMap(ctx, name)
 		if err == nil {
 			continue
 		}
 		if apierrors.IsNotFound(err) {
 			missing.Insert(name)
+		} else {
+			return fmt.Errorf("configmap/%s: %w", name, err)
 		}
 	}
 	if missing.Len() == 0 {
@@ -1080,12 +1219,14 @@ func (c InstallerController) ensureUnrevisionedSecretResourcesExists(ctx context
 		if secret.Optional {
 			continue
 		}
-		_, err := c.secretsGetter.Secrets(c.targetNamespace).Get(ctx, secret.Name, metav1.GetOptions{})
+		_, err := c.getSecret(ctx, secret.Name)
 		if err == nil {
 			continue
 		}
 		if apierrors.IsNotFound(err) {
 			missing.Insert(secret.Name)
+		} else {
+			return fmt.Errorf("secret/%s: %w", secret.Name, err)
 		}
 	}
 	if missing.Len() == 0 {
@@ -1100,12 +1241,14 @@ func (c InstallerController) ensureUnrevisionedConfigMapResourcesExists(ctx cont
 		if config.Optional {
 			continue
 		}
-		_, err := c.configMapsGetter.ConfigMaps(c.targetNamespace).Get(ctx, config.Name, metav1.GetOptions{})
+		_, err := c.getConfigMap(ctx, config.Name)
 		if err == nil {
 			continue
 		}
 		if apierrors.IsNotFound(err) {
 			missing.Insert(config.Name)
+		} else {
+			return fmt.Errorf("configmap/%s: %w", config.Name, err)
 		}
 	}
 	if missing.Len() == 0 {
@@ -1116,13 +1259,25 @@ func (c InstallerController) ensureUnrevisionedConfigMapResourcesExists(ctx cont
 
 // ensureRequiredResourcesExist makes sure that all non-optional resources are ready or it will return an error to trigger a requeue so that we try again.
 func (c InstallerController) ensureRequiredResourcesExist(ctx context.Context, revisionNumber int32) error {
-	errs := []error{}
-
-	errs = append(errs, c.ensureUnrevisionedConfigMapResourcesExists(ctx, c.certConfigMaps))
-	errs = append(errs, c.ensureUnrevisionedSecretResourcesExists(ctx, c.certSecrets))
-
-	errs = append(errs, c.ensureConfigMapRevisionResourcesExists(ctx, c.configMaps, revisionNumber))
-	errs = append(errs, c.ensureSecretRevisionResourcesExists(ctx, c.secrets, revisionNumber))
+	checks := []func() error{
+		func() error { return c.ensureUnrevisionedConfigMapResourcesExists(ctx, c.certConfigMaps) },
+		func() error { return c.ensureUnrevisionedSecretResourcesExists(ctx, c.certSecrets) },
+		func() error { return c.ensureConfigMapRevisionResourcesExists(ctx, c.configMaps, revisionNumber) },
+		func() error { return c.ensureSecretRevisionResourcesExists(ctx, c.secrets, revisionNumber) },
+	}
+	var errs []error
+	for _, check := range checks {
+		checkErr := check()
+		if checkErr == nil {
+			continue
+		}
+		var cacheErr informerCacheInconsistencyError
+		if stderrors.As(checkErr, &cacheErr) {
+			c.eventRecorder.Warningf("InformerCacheInconsistent", "%s", checkErr)
+			return fmt.Errorf("informer cache inconsistency: %w", checkErr)
+		}
+		errs = append(errs, checkErr)
+	}
 
 	aggregatedErr := utilerrors.NewAggregate(errs)
 	if aggregatedErr == nil {

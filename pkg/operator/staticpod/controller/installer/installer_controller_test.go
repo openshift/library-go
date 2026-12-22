@@ -2111,7 +2111,8 @@ func TestInstallerController_manageInstallationPods(t *testing.T) {
 				secrets:             tt.fields.secrets,
 				command:             tt.fields.command,
 				operatorClient:      tt.fields.operatorConfigClient,
-				configMapsGetter:    tt.fields.kubeClient.CoreV1(),
+				configMapClient:     tt.fields.kubeClient.CoreV1().ConfigMaps(tt.fields.targetNamespace),
+				secretClient:        tt.fields.kubeClient.CoreV1().Secrets(tt.fields.targetNamespace),
 				podsGetter:          tt.fields.kubeClient.CoreV1(),
 				eventRecorder:       tt.fields.eventRecorder,
 				installerPodImageFn: tt.fields.installerPodImageFn,
@@ -2489,8 +2490,8 @@ func TestEnsureRequiredResources(t *testing.T) {
 				secrets:         test.secrets,
 				eventRecorder:   eventstesting.NewTestingEventRecorder(t),
 
-				configMapsGetter: client.CoreV1(),
-				secretsGetter:    client.CoreV1(),
+				configMapClient: client.CoreV1().ConfigMaps("ns"),
+				secretClient:    client.CoreV1().Secrets("ns"),
 			}
 
 			actual := c.ensureRequiredResourcesExist(context.TODO(), test.revisionNumber)
