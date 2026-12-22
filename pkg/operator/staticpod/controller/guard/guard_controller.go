@@ -158,6 +158,13 @@ func getGuardPDBName(prefix string) string {
 	return fmt.Sprintf("%s-guard-pdb", prefix)
 }
 
+func readOnlyRootFilesystemEnabled(container corev1.Container) bool {
+	if container.SecurityContext == nil {
+		return false
+	}
+	return ptr.Deref(container.SecurityContext.ReadOnlyRootFilesystem, false)
+}
+
 func nodeConditionFinder(status *corev1.NodeStatus, condType corev1.NodeConditionType) *corev1.NodeCondition {
 	for i := range status.Conditions {
 		if status.Conditions[i].Type == condType {
@@ -408,6 +415,12 @@ func (c *GuardController) sync(ctx context.Context, syncCtx factory.SyncContext)
 				}
 				if actual.Spec.ServiceAccountName != pod.Spec.ServiceAccountName {
 					klog.V(5).Infof("Service Account changed, deleting %v so the guard can be re-created", pod.Name)
+					delete = true
+				}
+				actualReadOnlyRootFilesystem := readOnlyRootFilesystemEnabled(actual.Spec.Containers[0])
+				desiredReadOnlyRootFilesystem := readOnlyRootFilesystemEnabled(pod.Spec.Containers[0])
+				if actualReadOnlyRootFilesystem != desiredReadOnlyRootFilesystem {
+					klog.V(5).Infof("Guard readOnlyRootFilesystem changed, deleting %v so the guard can be re-created", pod.Name)
 					delete = true
 				}
 				if delete {
