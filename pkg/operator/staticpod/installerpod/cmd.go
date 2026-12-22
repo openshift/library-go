@@ -469,6 +469,14 @@ func (o *InstallOptions) Run(ctx context.Context) error {
 	return nil
 }
 
+var (
+	// otherInstallersPollInterval is how often waitForOtherInstallerRevisionsToSettle checks the other installer pods on this node.
+	otherInstallersPollInterval = 10 * time.Second
+	// otherInstallersSettleDuration is how long waitForOtherInstallerRevisionsToSettle waits after other installer pods
+	// on this node it had to wait for have terminated.
+	otherInstallersSettleDuration = 30 * time.Second
+)
+
 func (o *InstallOptions) waitForOtherInstallerRevisionsToSettle(ctx context.Context) error {
 	currRevision64, err := strconv.ParseInt(o.Revision, 10, 32)
 	if err != nil {
@@ -479,7 +487,8 @@ func (o *InstallOptions) waitForOtherInstallerRevisionsToSettle(ctx context.Cont
 	// at this point we have a list of all the installer pods present on this node we need to check
 	// 1. is there a revision later than us present right now.  If yes, exit.
 	// 2. is there an installer pod present that has not finished running, wait until it is finished.
-	err = wait.PollImmediateWithContext(ctx, 10*time.Second, 60*time.Second, func(ctx context.Context) (done bool, err error) {
+	waitedForOtherInstallers := false
+	err = wait.PollImmediateWithContext(ctx, otherInstallersPollInterval, 60*time.Second, func(ctx context.Context) (done bool, err error) {
 		installerPods, err := o.getInstallerPodsOnThisNode(ctx)
 		if err != nil {
 			klog.Warningf("Error getting installer pods on current node %s: %v", o.NodeName, err)
@@ -513,12 +522,14 @@ func (o *InstallOptions) waitForOtherInstallerRevisionsToSettle(ctx context.Cont
 			// wait until we have at least one container status to check
 			if len(pod.Status.ContainerStatuses) == 0 {
 				klog.Infof("Pod container statuses for node %s are empty, waiting", o.NodeName)
+				waitedForOtherInstallers = true
 				return false, nil
 			}
 			for _, container := range pod.Status.ContainerStatuses {
 				// if the container isn't terminated, we need this installer pod to wait until it is.
 				if container.State.Terminated == nil {
 					klog.Infof("Pod container: %s state for node %s is not terminated, waiting", container.Name, o.NodeName)
+					waitedForOtherInstallers = true
 					return false, nil
 				}
 			}
@@ -530,11 +541,18 @@ func (o *InstallOptions) waitForOtherInstallerRevisionsToSettle(ctx context.Cont
 		return err
 	}
 
-	klog.Infof("Waiting additional period after revisions have settled for node %s", o.NodeName)
-	// once there are no other running revisions, wait Xs.
+	// once other running revisions we had to wait for have terminated, wait Xs.
 	// In an extreme case, this can be grace period seconds+1.  Trying 30s to start. Etcd has been the worst off since
 	// it requires 2 out 3 to be functioning.
-	time.Sleep(30 * time.Second)
+	// When there was no other installer to wait for, there is nothing to settle.
+	if waitedForOtherInstallers {
+		klog.Infof("Waiting additional period after revisions have settled for node %s", o.NodeName)
+		select {
+		case <-time.After(otherInstallersSettleDuration):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 
 	klog.Infof("Getting installer pods for node %s", o.NodeName)
 	installerPods, err := o.getInstallerPodsOnThisNode(ctx)

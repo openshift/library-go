@@ -311,3 +311,80 @@ func checkFileContentMatchesPod(t *testing.T, file, expected string) {
 		t.Errorf("unexpected pod was written %v", actualPod)
 	}
 }
+
+func TestWaitForOtherInstallerRevisionsToSettle(t *testing.T) {
+	installerPod := func(name string, terminated bool) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test", Labels: map[string]string{"app": "installer"}},
+			Spec:       corev1.PodSpec{NodeName: "master-0"},
+			Status:     corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "installer", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
+		}
+		if terminated {
+			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
+		}
+		return pod
+	}
+
+	for _, tc := range []struct {
+		name             string
+		pods             []*corev1.Pod
+		finishOtherAfter string
+		expectSettleWait bool
+		expectErr        bool
+	}{
+		{
+			name: "no other installer, no settle wait",
+			pods: []*corev1.Pod{installerPod("installer-2-master-0", false)},
+		},
+		{
+			name: "other installer already terminated, no settle wait",
+			pods: []*corev1.Pod{installerPod("installer-1-master-0", true), installerPod("installer-2-master-0", false)},
+		},
+		{
+			name:             "other installer still running, settle wait after it terminated",
+			pods:             []*corev1.Pod{installerPod("installer-1-master-0", false), installerPod("installer-2-master-0", false)},
+			finishOtherAfter: "installer-1-master-0",
+			expectSettleWait: true,
+		},
+		{
+			name:      "newer installer present, error",
+			pods:      []*corev1.Pod{installerPod("installer-2-master-0", false), installerPod("installer-3-master-0", false)},
+			expectErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func(interval, settle time.Duration) {
+				otherInstallersPollInterval, otherInstallersSettleDuration = interval, settle
+			}(otherInstallersPollInterval, otherInstallersSettleDuration)
+			otherInstallersPollInterval = 10 * time.Millisecond
+			otherInstallersSettleDuration = 500 * time.Millisecond
+
+			client := fake.NewSimpleClientset()
+			for _, pod := range tc.pods {
+				if _, err := client.CoreV1().Pods("test").Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(tc.finishOtherAfter) > 0 {
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					if _, err := client.CoreV1().Pods("test").UpdateStatus(context.TODO(), installerPod(tc.finishOtherAfter, true), metav1.UpdateOptions{}); err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+
+			o := &InstallOptions{KubeClient: client, Namespace: "test", NodeName: "master-0", Revision: "2"}
+			start := time.Now()
+			err := o.waitForOtherInstallerRevisionsToSettle(context.TODO())
+			elapsed := time.Since(start)
+
+			if tc.expectErr != (err != nil) {
+				t.Fatalf("expected error: %v, got: %v", tc.expectErr, err)
+			}
+			if waited := elapsed >= otherInstallersSettleDuration; waited != tc.expectSettleWait {
+				t.Errorf("expected settle wait: %v, took %v", tc.expectSettleWait, elapsed)
+			}
+		})
+	}
+}
