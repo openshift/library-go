@@ -286,6 +286,62 @@ func TestTransportClientCertificate(t *testing.T) {
 	assert.Len(t, underlyingTransport(t, roundTripper).TLSClientConfig.Certificates, 2)
 }
 
+func TestTransportServerName(t *testing.T) {
+	ca := newTestCA(t, "server-name-ca")
+	// The server certificate is valid for 127.0.0.1 and localhost only.
+	server := startTLSServer(t, ca.serverCertificate, nil)
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	_, port, err := net.SplitHostPort(serverURL.Host)
+	require.NoError(t, err)
+
+	byIP := server.URL
+	byName := "https://" + net.JoinHostPort("localhost", port)
+
+	tests := []struct {
+		name       string
+		serverName string
+		target     string
+		wantOK     bool
+	}{
+		{name: "default verifies URL host", target: byIP, wantOK: true},
+		{name: "matching name overrides URL host", serverName: "localhost", target: byIP, wantOK: true},
+		{name: "mismatching name fails for IP URL", serverName: "other.example.com", target: byIP},
+		{name: "mismatching name fails for hostname URL", serverName: "other.example.com", target: byName},
+		{name: "empty name keeps default", serverName: "", target: byName, wantOK: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			roundTripper, err := NewRoundTripper(WithServerName(test.serverName), WithCAData("server-ca", ca.pem))
+			require.NoError(t, err)
+			assert.Equal(t, test.serverName, underlyingTransport(t, roundTripper).TLSClientConfig.ServerName)
+
+			if test.wantOK {
+				assertGetSucceeds(t, roundTripper, test.target)
+			} else {
+				assertGetFails(t, roundTripper, test.target)
+			}
+		})
+	}
+
+	t.Run("last one wins and survives CA reload", func(t *testing.T) {
+		provider := newTestCAProvider("ca", ca.pem)
+		roundTripper, err := NewRoundTripper(
+			WithServerName("other.example.com"),
+			WithServerName("localhost"),
+			WithCAContentProvider(provider),
+		)
+		require.NoError(t, err)
+		old := underlyingTransport(t, roundTripper)
+		provider.setContent(ca.pem)
+		provider.notify()
+		rebuilt := waitForTransportRebuild(t, roundTripper, old)
+		assert.Equal(t, "localhost", rebuilt.TLSClientConfig.ServerName)
+		assertGetSucceeds(t, roundTripper, byIP)
+	})
+}
+
 func TestTransportProxyConfiguration(t *testing.T) {
 	t.Run("environment default", func(t *testing.T) {
 		roundTripper, err := NewRoundTripper()
