@@ -313,6 +313,8 @@ func (cs *APIServerControllerSet) WithRevisionController(
 	operatorClient v1helpers.OperatorClient,
 	configMapGetter corev1client.ConfigMapsGetter,
 	secretGetter corev1client.SecretsGetter,
+	liveConfigMapGetter corev1client.ConfigMapsGetter,
+	liveSecretGetter corev1client.SecretsGetter,
 ) *APIServerControllerSet {
 	cs.revisionController.controller = revisioncontroller.NewRevisionController(
 		cs.name,
@@ -323,6 +325,8 @@ func (cs *APIServerControllerSet) WithRevisionController(
 		operatorClient,
 		configMapGetter,
 		secretGetter,
+		liveConfigMapGetter,
+		liveSecretGetter,
 		cs.eventRecorder,
 		nil,
 		nil,
