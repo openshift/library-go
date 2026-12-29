@@ -1737,10 +1737,47 @@ func TestGetImplicitlyEnabledCapabilities(t *testing.T) {
 			expected: sets.New[configv1.ClusterVersionCapability](),
 		},
 		{
-			// Capabilities is documented as optional, so a nil one must not panic. The update
-			// manifest here has no annotations, which every filter rejects, so the comparison
-			// reaches the point where the enabled capabilities are consulted.
-			name:                    "no capabilities in the inclusion configuration",
+			// Capabilities is documented as optional, so a nil one must not panic. The
+			// current configuration is the one whose enabled capabilities are subtracted.
+			name:                    "no capabilities in the current inclusion configuration",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			updateConfig: &InclusionConfiguration{Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			}},
+			currentConfig: &InclusionConfiguration{},
+			expected:      sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			// The update manifest is excluded by a feature gate, not by a capability.
+			// Enabling cap2 would leave it just as excluded, so it enables nothing.
+			name:                    "the update manifest is excluded on non-capability grounds",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests: []Manifest{getManifestWithAnnotations("Test", "name1", map[string]string{
+				CapabilityAnnotation:  "cap2",
+				featureGateAnnotation: "FeatureX",
+			})},
+			updateConfig: &InclusionConfiguration{
+				EnabledFeatureGates: sets.New[string](),
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+			},
+			currentConfig: &InclusionConfiguration{
+				EnabledFeatureGates: sets.New[string](),
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			// A manifest with no annotations is rejected by every filter, so nothing about
+			// its capabilities can be concluded.
+			name:                    "the update manifest has no annotations",
 			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
 			updatePayloadManifests:  []Manifest{getManifestWithAnnotations("Test", "name1", nil)},
 			updateConfig:            &InclusionConfiguration{},

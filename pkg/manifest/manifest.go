@@ -599,7 +599,15 @@ type InclusionConfiguration struct {
 // manifest may, for instance, carry a feature gate annotation in one release and not the other.
 // The configurations decide which manifests the cluster reconciles; they are applied here with
 // unknown capabilities allowed, since a newer release may define capabilities this cluster has
-// never heard of.
+// never heard of. Only a manifest the update release excludes on capability grounds implies
+// anything: one excluded by any other filter would stay excluded however its capabilities were
+// enabled.
+//
+// What differs between the two configurations is the release-specific filtering. Capabilities
+// is not that: it describes the cluster rather than a release, so both configurations are
+// expected to carry the same one. Giving them different capabilities asks what a cluster that
+// has two enablement states at once would reconcile, which is not a question about any cluster,
+// and the answer reflects that.
 //
 // currentImplicitlyEnabled is the set of capabilities already implicitly enabled on the cluster,
 // that is, those it must treat as enabled even though the ClusterVersion does not request them.
@@ -625,6 +633,25 @@ func GetImplicitlyEnabledCapabilities(
 		)
 		// update manifest is enabled, no need to check
 		if updateManErr == nil {
+			continue
+		}
+		// The manifest is excluded, but only a capability can be implicitly enabled by
+		// this comparison, so an exclusion on any other ground implies nothing: enabling
+		// a capability would leave the manifest just as excluded as it is now. Repeating
+		// the check with no capability filtering tells the two apart, since what remains
+		// is every other filter.
+		if err := updateManifest.IncludeAllowUnknownCapabilities(
+			updateManifestInclusionConfiguration.ExcludeIdentifier,
+			updateManifestInclusionConfiguration.RequiredFeatureSet,
+			updateManifestInclusionConfiguration.Profile,
+			nil,
+			updateManifestInclusionConfiguration.Overrides,
+			updateManifestInclusionConfiguration.EnabledFeatureGates,
+			updateManifestInclusionConfiguration.MajorVersion,
+			true,
+		); err != nil {
+			klog.V(4).Infof("%s is excluded from the update payload for a reason other than capabilities, so it implicitly enables none: %v",
+				updateManifest.String(), err)
 			continue
 		}
 		for _, currentManifest := range currentPayloadManifests {
