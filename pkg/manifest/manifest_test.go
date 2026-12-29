@@ -1736,6 +1736,17 @@ func TestGetImplicitlyEnabledCapabilities(t *testing.T) {
 			}},
 			expected: sets.New[configv1.ClusterVersionCapability](),
 		},
+		{
+			// Capabilities is documented as optional, so a nil one must not panic. The update
+			// manifest here has no annotations, which every filter rejects, so the comparison
+			// reaches the point where the enabled capabilities are consulted.
+			name:                    "no capabilities in the inclusion configuration",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifestWithAnnotations("Test", "name1", nil)},
+			updateConfig:            &InclusionConfiguration{},
+			currentConfig:           &InclusionConfiguration{},
+			expected:                sets.New[configv1.ClusterVersionCapability](),
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

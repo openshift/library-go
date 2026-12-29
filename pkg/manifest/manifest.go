@@ -580,9 +580,6 @@ type InclusionConfiguration struct {
 	// Overrides excludes manifests for overridden resources.
 	Overrides []configv1.ComponentOverride
 
-	// Platform, if non-nil, excludes CredentialsRequests manifests unless they match the infrastructure platform.
-	Platform *string
-
 	// EnabledFeatureGates excludes manifests with a feature gate requirement when the condition is not met.
 	EnabledFeatureGates sets.Set[string]
 
@@ -590,14 +587,23 @@ type InclusionConfiguration struct {
 	MajorVersion *uint64
 }
 
-// GetImplicitlyEnabledCapabilities returns a set of capabilities that are implicitly enabled after a cluster update.
-// The arguments are two sets of manifests, manifest inclusion configuration, and
-// a set of capabilities that are implicitly enabled on the cluster, i.e., the capabilities
-// that are NOT specified in the cluster version but has to considered enabled on the cluster.
-// The manifest inclusion configuration is used to determine if a manifest should be included.
-// In other words, whether, or not the cluster version operator reconcile that manifest on the cluster.
-// The two sets of manifests are respectively from the release that is currently running on the cluster and
-// from the release that the cluster is updated to.
+// GetImplicitlyEnabledCapabilities returns the capabilities that an update implicitly enables.
+//
+// A capability is implicitly enabled when a resource the cluster already reconciles joins it in
+// the release being updated to. Refusing to reconcile that resource after the update would be a
+// regression, so the capability comes along with the update even though nothing asked for it.
+//
+// The two manifest sets are, in order, the manifests of the release the cluster is updating to
+// and the manifests of the release currently running on the cluster. Each has its own inclusion
+// configuration, because what the cluster reconciles is decided separately for each release: a
+// manifest may, for instance, carry a feature gate annotation in one release and not the other.
+// The configurations decide which manifests the cluster reconciles; they are applied here with
+// unknown capabilities allowed, since a newer release may define capabilities this cluster has
+// never heard of.
+//
+// currentImplicitlyEnabled is the set of capabilities already implicitly enabled on the cluster,
+// that is, those it must treat as enabled even though the ClusterVersion does not request them.
+// What comes back is that set as the update leaves it.
 func GetImplicitlyEnabledCapabilities(
 	updatePayloadManifests []Manifest,
 	currentPayloadManifests []Manifest,
@@ -638,10 +644,16 @@ func GetImplicitlyEnabledCapabilities(
 			); err != nil {
 				continue
 			}
+			// Capabilities is optional, and a nil one carries no enablement information,
+			// so there is nothing to subtract on its account.
+			var currentlyEnabled []configv1.ClusterVersionCapability
+			if currentManifestInclusionConfiguration.Capabilities != nil {
+				currentlyEnabled = currentManifestInclusionConfiguration.Capabilities.EnabledCapabilities
+			}
 			newImplicitlyEnabled := sets.New[configv1.ClusterVersionCapability](updateManifest.GetManifestCapabilities()...).
 				Difference(sets.New[configv1.ClusterVersionCapability](currentManifest.GetManifestCapabilities()...)).
 				Difference(currentImplicitlyEnabled).
-				Difference(sets.New[configv1.ClusterVersionCapability](currentManifestInclusionConfiguration.Capabilities.EnabledCapabilities...))
+				Difference(sets.New[configv1.ClusterVersionCapability](currentlyEnabled...))
 			ret = ret.Union(newImplicitlyEnabled)
 			if newImplicitlyEnabled.Len() > 0 {
 				klog.V(2).Infof("%s has changed and is now part of one or more disabled capabilities. The following capabilities will be implicitly enabled: %s",
