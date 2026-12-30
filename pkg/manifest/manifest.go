@@ -611,7 +611,9 @@ type InclusionConfiguration struct {
 //
 // currentImplicitlyEnabled is the set of capabilities already implicitly enabled on the cluster,
 // that is, those it must treat as enabled even though the ClusterVersion does not request them.
-// What comes back is that set as the update leaves it.
+// They count as enabled when the current release is filtered, so a caller is free to leave them
+// out of the current configuration's capabilities. What comes back is that set as the update
+// leaves it.
 func GetImplicitlyEnabledCapabilities(
 	updatePayloadManifests []Manifest,
 	currentPayloadManifests []Manifest,
@@ -654,6 +656,10 @@ func GetImplicitlyEnabledCapabilities(
 				updateManifest.String(), err)
 			continue
 		}
+		// A capability the cluster already has implicitly enabled is enabled as far as
+		// reconciliation goes, even though the ClusterVersion does not request it, so the
+		// current release is filtered with it counted among the enabled capabilities.
+		currentCapabilities := withImplicitlyEnabled(currentManifestInclusionConfiguration.Capabilities, currentImplicitlyEnabled)
 		for _, currentManifest := range currentPayloadManifests {
 			if !updateManifest.SameResourceID(currentManifest) {
 				continue
@@ -663,7 +669,7 @@ func GetImplicitlyEnabledCapabilities(
 				currentManifestInclusionConfiguration.ExcludeIdentifier,
 				currentManifestInclusionConfiguration.RequiredFeatureSet,
 				currentManifestInclusionConfiguration.Profile,
-				currentManifestInclusionConfiguration.Capabilities,
+				currentCapabilities,
 				currentManifestInclusionConfiguration.Overrides,
 				currentManifestInclusionConfiguration.EnabledFeatureGates,
 				currentManifestInclusionConfiguration.MajorVersion,
@@ -689,4 +695,16 @@ func GetImplicitlyEnabledCapabilities(
 		}
 	}
 	return ret
+}
+
+// withImplicitlyEnabled returns capabilities with implicitlyEnabled counted among its enabled
+// and known capabilities. The argument is left untouched.
+func withImplicitlyEnabled(capabilities *configv1.ClusterVersionCapabilitiesStatus, implicitlyEnabled sets.Set[configv1.ClusterVersionCapability]) *configv1.ClusterVersionCapabilitiesStatus {
+	if capabilities == nil || implicitlyEnabled.Len() == 0 {
+		return capabilities
+	}
+	merged := *capabilities
+	merged.EnabledCapabilities = sets.List(sets.New(capabilities.EnabledCapabilities...).Union(implicitlyEnabled))
+	merged.KnownCapabilities = sets.List(sets.New(capabilities.KnownCapabilities...).Union(implicitlyEnabled))
+	return &merged
 }

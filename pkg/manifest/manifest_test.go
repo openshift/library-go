@@ -1577,15 +1577,19 @@ func TestGetImplicitlyEnabledCapabilities(t *testing.T) {
 			name:                    "different manifest",
 			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
 			updatePayloadManifests:  []Manifest{getManifest("Diff", "name1", "cap2")},
-			expected:                sets.New[configv1.ClusterVersionCapability](),
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability](),
 		},
 		{
 			name:                    "current manifest not enabled",
 			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
 			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
 			status: &configv1.ClusterVersionCapabilitiesStatus{
-				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap2"},
-				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap2"},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{},
 			},
 			expected: sets.New[configv1.ClusterVersionCapability](),
 		},
@@ -1783,6 +1787,20 @@ func TestGetImplicitlyEnabledCapabilities(t *testing.T) {
 			updateConfig:            &InclusionConfiguration{},
 			currentConfig:           &InclusionConfiguration{},
 			expected:                sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			// cap1 is enabled only implicitly, so the ClusterVersion does not request it and
+			// a caller may leave it out of the enabled capabilities. The cluster reconciles
+			// the current manifest all the same, and the update joins it to cap2.
+			name:                    "the current manifest is reconciled only through an implicit capability",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap1+cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{},
+			},
+			currentImplicitlyEnabled: sets.New[configv1.ClusterVersionCapability]("cap1"),
+			expected:                 sets.New[configv1.ClusterVersionCapability]("cap1", "cap2"),
 		},
 	}
 	for _, test := range tests {
