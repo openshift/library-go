@@ -12,6 +12,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/davecgh/go-spew/spew"
+	"github.com/google/go-cmp/cmp"
 	configv1 "github.com/openshift/api/config/v1"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1508,5 +1509,338 @@ metadata:
 		Raw: []byte(raw),
 		GVK: obj.GroupVersionKind(),
 		Obj: obj,
+	}
+}
+
+// getManifest returns a manifest for the given resource, belonging to the given capabilities.
+// caps is the value of the capability annotation, so several capabilities are joined with "+".
+func getManifest(kind, name, caps string) Manifest {
+	return getManifestWithAnnotations(kind, name, map[string]string{CapabilityAnnotation: caps})
+}
+
+// getManifestWithAnnotations returns a manifest for the given resource, carrying the given
+// annotations. An empty map produces a manifest with no annotations at all, which every
+// inclusion filter rejects.
+func getManifestWithAnnotations(kind, name string, annotations map[string]string) Manifest {
+	metadata := map[string]interface{}{
+		"name":      name,
+		"namespace": "ns1",
+	}
+	if len(annotations) > 0 {
+		asInterface := make(map[string]interface{}, len(annotations))
+		for key, value := range annotations {
+			asInterface[key] = value
+		}
+		metadata["annotations"] = asInterface
+	}
+	return Manifest{
+		id: resourceId{Kind: kind, Name: name, Namespace: "ns1"},
+		Obj: &unstructured.Unstructured{
+			Object: map[string]interface{}{"metadata": metadata},
+		},
+	}
+}
+
+func TestGetImplicitlyEnabledCapabilities(t *testing.T) {
+	tests := []struct {
+		name string
+
+		currentPayloadManifests  []Manifest
+		updatePayloadManifests   []Manifest
+		status                   *configv1.ClusterVersionCapabilitiesStatus
+		updateConfig             *InclusionConfiguration
+		currentConfig            *InclusionConfiguration
+		currentImplicitlyEnabled sets.Set[configv1.ClusterVersionCapability]
+		expected                 sets.Set[configv1.ClusterVersionCapability]
+	}{
+		{
+			name:                    "basic",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			name:                    "basic with unknown cap",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			name:                    "different manifest",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Diff", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			name:                    "current manifest not enabled",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			name:                    "new cap already enabled",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1", "cap2"},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			name:                    "already implicitly enabled",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			currentImplicitlyEnabled: sets.New[configv1.ClusterVersionCapability]("cap2"),
+			expected:                 sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			name: "only add cap once",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1"),
+				getManifest("Test", "name2", "cap1")},
+			updatePayloadManifests: []Manifest{getManifest("Test", "name1", "cap2"),
+				getManifest("Test", "name2", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			name: "complex",
+			currentPayloadManifests: []Manifest{
+				getManifest("Test", "name1", "cap1+cap3+cap5+cap7"),
+				getManifest("Test", "name2", "cap1+cap2+cap4+cap6+cap8"),
+				getManifest("Test", "name3", "cap2+cap9+cap11+cap13+cap15"),
+				getManifest("Test", "name4", "cap10+cap12+cap14+cap16"),
+				getManifest("Test", "name5", "cap17+cap19+cap21+cap23"),
+				getManifest("Test", "name6", "cap18+cap20+cap22+cap24"),
+			},
+			updatePayloadManifests: []Manifest{
+				getManifest("Test", "name1", "cap111+cap113+cap115+cap117"),
+				getManifest("Test", "name2", "cap111+cap112+cap114+cap116+cap118"),
+				getManifest("Test", "name3", "cap112+cap119+cap1111+cap1113+cap1115"),
+				getManifest("Test", "name4", "cap1110+cap1112+cap1114+cap1116"),
+				getManifest("Test", "name5", "cap17+cap19+cap21+cap23"),
+				getManifest("Test", "name6", "cap18+cap20+cap22+cap24"),
+			},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities: []configv1.ClusterVersionCapability{
+					"cap1", "cap2", "cap3", "cap4", "cap5", "cap6",
+					"cap7", "cap8", "cap9", "cap10", "cap11", "cap12",
+					"cap13", "cap14", "cap15", "cap16", "cap17", "cap18",
+					"cap19", "cap20", "cap21", "cap22", "cap23", "cap24",
+					"cap111", "cap112", "cap113", "cap114", "cap115", "cap116",
+					"cap117", "cap118", "cap119", "cap1111", "cap1113", "cap1115",
+					"cap1110", "cap1112", "cap1114", "cap1116"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{
+					"cap1", "cap2", "cap3", "cap4", "cap5", "cap6",
+					"cap7", "cap8", "cap9", "cap10", "cap11", "cap12",
+					"cap13", "cap14", "cap15", "cap16", "cap17", "cap18",
+					"cap19", "cap20", "cap21", "cap22", "cap23", "cap24"},
+			},
+			currentImplicitlyEnabled: sets.New[configv1.ClusterVersionCapability](
+				"cap000", "cap111", "cap112", "cap113", "cap114"),
+			expected: sets.New[configv1.ClusterVersionCapability](
+				"cap000", "cap111", "cap112", "cap113", "cap114",
+				"cap115", "cap116", "cap117", "cap118", "cap119",
+				"cap1110", "cap1111", "cap1112", "cap1113", "cap1114",
+				"cap1115", "cap1116"),
+		},
+		{
+			name:                    "no update manifests",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			currentImplicitlyEnabled: sets.New[configv1.ClusterVersionCapability]("cap1"),
+			expected:                 sets.New[configv1.ClusterVersionCapability]("cap1"),
+		},
+		{
+			name:                   "no current manifests",
+			updatePayloadManifests: []Manifest{getManifest("Test", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			currentImplicitlyEnabled: sets.New[configv1.ClusterVersionCapability]("cap1"),
+			expected:                 sets.New[configv1.ClusterVersionCapability]("cap1"),
+		},
+		{
+			name:                    "duplicate manifests",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests: []Manifest{getManifest("Test", "name1", "cap2"),
+				getManifest("Test", "name1", "cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			// Each release is filtered with its own configuration. Here the current manifest
+			// requires a feature gate that the update release no longer enables; filtering it
+			// with the update configuration would wrongly read it as not reconciled.
+			name: "a feature gate enabled only in the current release",
+			currentPayloadManifests: []Manifest{getManifestWithAnnotations("Test", "name1", map[string]string{
+				CapabilityAnnotation:  "cap1",
+				featureGateAnnotation: "FeatureA",
+			})},
+			updatePayloadManifests: []Manifest{getManifest("Test", "name1", "cap2")},
+			updateConfig: &InclusionConfiguration{
+				EnabledFeatureGates: sets.New[string]("FeatureB"),
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+			},
+			currentConfig: &InclusionConfiguration{
+				EnabledFeatureGates: sets.New[string]("FeatureA"),
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			// Whether a capability counts as already enabled is decided by the current
+			// configuration, since that is the one describing the cluster as it is now.
+			name:                    "the current configuration decides which capabilities are already enabled",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			updateConfig: &InclusionConfiguration{Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			}},
+			currentConfig: &InclusionConfiguration{Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1", "cap2"},
+			}},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			// Capabilities is documented as optional, so a nil one must not panic. The
+			// current configuration is the one whose enabled capabilities are subtracted.
+			name:                    "no capabilities in the current inclusion configuration",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			updateConfig: &InclusionConfiguration{Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			}},
+			currentConfig: &InclusionConfiguration{},
+			expected:      sets.New[configv1.ClusterVersionCapability]("cap2"),
+		},
+		{
+			// The update manifest is excluded by a feature gate, not by a capability.
+			// Enabling cap2 would leave it just as excluded, so it enables nothing.
+			name:                    "the update manifest is excluded on non-capability grounds",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests: []Manifest{getManifestWithAnnotations("Test", "name1", map[string]string{
+				CapabilityAnnotation:  "cap2",
+				featureGateAnnotation: "FeatureX",
+			})},
+			updateConfig: &InclusionConfiguration{
+				EnabledFeatureGates: sets.New[string](),
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+			},
+			currentConfig: &InclusionConfiguration{
+				EnabledFeatureGates: sets.New[string](),
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+			},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			// A manifest with no annotations is rejected by every filter, so nothing about
+			// its capabilities can be concluded.
+			name:                    "the update manifest has no annotations",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifestWithAnnotations("Test", "name1", nil)},
+			updateConfig:            &InclusionConfiguration{},
+			currentConfig:           &InclusionConfiguration{},
+			expected:                sets.New[configv1.ClusterVersionCapability](),
+		},
+		{
+			// cap1 is enabled only implicitly, so the ClusterVersion does not request it and
+			// a caller may leave it out of the enabled capabilities. The cluster reconciles
+			// the current manifest all the same, and the update joins it to cap2.
+			name:                    "the current manifest is reconciled only through an implicit capability",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap1+cap2")},
+			status: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{},
+			},
+			currentImplicitlyEnabled: sets.New[configv1.ClusterVersionCapability]("cap1"),
+			expected:                 sets.New[configv1.ClusterVersionCapability]("cap1", "cap2"),
+		},
+		{
+			// Overrides are the only filter applied after capabilities, so an overridden
+			// manifest that also has a disabled capability is reported by the first pass as
+			// a capability exclusion. It is excluded either way, and the second pass is what
+			// says so.
+			name:                    "the update manifest is overridden as well as capability-disabled",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			updateConfig: &InclusionConfiguration{
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+				Overrides: []configv1.ComponentOverride{
+					{Kind: "Test", Name: "name1", Namespace: "ns1", Unmanaged: true},
+				},
+			},
+			currentConfig: &InclusionConfiguration{Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			}},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			updateConfig := InclusionConfiguration{Capabilities: test.status}
+			if test.updateConfig != nil {
+				updateConfig = *test.updateConfig
+			}
+			currentConfig := InclusionConfiguration{Capabilities: test.status}
+			if test.currentConfig != nil {
+				currentConfig = *test.currentConfig
+			}
+			actual := GetImplicitlyEnabledCapabilities(test.updatePayloadManifests, test.currentPayloadManifests,
+				updateConfig, currentConfig, test.currentImplicitlyEnabled)
+			if diff := cmp.Diff(test.expected, actual); diff != "" {
+				t.Errorf("actual differs from expected:\n%s", diff)
+			}
+		})
 	}
 }
