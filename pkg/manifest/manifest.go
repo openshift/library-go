@@ -580,7 +580,10 @@ type InclusionConfiguration struct {
 	// Overrides excludes manifests for overridden resources.
 	Overrides []configv1.ComponentOverride
 
-	// EnabledFeatureGates excludes manifests with a feature gate requirement when the condition is not met.
+	// EnabledFeatureGates, if non-nil, excludes manifests with a feature gate requirement
+	// that the set does not satisfy. Nil and empty differ: a nil set does no feature gate
+	// filtering at all, while an empty one enables no feature gate and so excludes every
+	// manifest that requires one.
 	EnabledFeatureGates sets.Set[string]
 
 	// MajorVersion, if non-nil, excludes manifests unless they match the major version.

@@ -1802,6 +1802,29 @@ func TestGetImplicitlyEnabledCapabilities(t *testing.T) {
 			currentImplicitlyEnabled: sets.New[configv1.ClusterVersionCapability]("cap1"),
 			expected:                 sets.New[configv1.ClusterVersionCapability]("cap1", "cap2"),
 		},
+		{
+			// Overrides are the only filter applied after capabilities, so an overridden
+			// manifest that also has a disabled capability is reported by the first pass as
+			// a capability exclusion. It is excluded either way, and the second pass is what
+			// says so.
+			name:                    "the update manifest is overridden as well as capability-disabled",
+			currentPayloadManifests: []Manifest{getManifest("Test", "name1", "cap1")},
+			updatePayloadManifests:  []Manifest{getManifest("Test", "name1", "cap2")},
+			updateConfig: &InclusionConfiguration{
+				Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+					KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+					EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+				},
+				Overrides: []configv1.ComponentOverride{
+					{Kind: "Test", Name: "name1", Namespace: "ns1", Unmanaged: true},
+				},
+			},
+			currentConfig: &InclusionConfiguration{Capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				KnownCapabilities:   []configv1.ClusterVersionCapability{"cap1", "cap2"},
+				EnabledCapabilities: []configv1.ClusterVersionCapability{"cap1"},
+			}},
+			expected: sets.New[configv1.ClusterVersionCapability](),
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
