@@ -2,10 +2,43 @@ package git
 
 import (
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 )
+
+func TestGitMaintenanceStaysInForeground(t *testing.T) {
+	binary, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	dir := t.TempDir()
+	config := filepath.Join(dir, "gitconfig")
+	const contents = "[maintenance]\n\tautoDetach = true\n[gc]\n\tautoDetach = true\n"
+	if err := os.WriteFile(config, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(), "GIT_CONFIG_GLOBAL="+config)
+	for name, repo := range map[string]Repository{
+		"default":         NewRepositoryWithEnv(env),
+		"explicit binary": NewRepositoryForBinaryWithEnvironment(binary, env),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, key := range []string{"maintenance.autoDetach", "gc.autoDetach"} {
+				got, stderr, err := repo.(*repository).git(dir, "config", "--bool", "--get", key)
+				if err != nil || got != "false" {
+					t.Errorf("expected %s=false, got %q (err: %v, stderr: %s)", key, got, err, stderr)
+				}
+			}
+		})
+	}
+	if got, err := os.ReadFile(config); err != nil || string(got) != contents {
+		t.Errorf("expected unchanged Git configuration, got %q (err: %v)", got, err)
+	}
+}
 
 func TestGetRootDir(t *testing.T) {
 	curDir := "/tests/dir"
